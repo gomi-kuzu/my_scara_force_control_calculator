@@ -1,0 +1,31 @@
+# ゲームパッド (PlayStation 配置, 左手だけ) の割り当て
+# 番号は joy パッケージの game_controller_node の標準配置 (SDL GameController)。
+# Logicool Dual Action で認識を確認済み。
+# 実機で `ros2 topic echo /joy` を見て、違っていたら直す。
+scara_joy_teleop:
+  ros__parameters:
+    require_deadman: true
+    # デッドマン (押している間だけ動く)。L2 は軸として届く。使わない方は -1
+    button_deadman: -1      # ボタンで指定する場合 (L1 = 9)
+    axis_deadman: 4         # L2
+    trigger_threshold: 0.5  # トリガーをこの割合以上押したら「押している」
+    button_up: 11           # 十字キー 上 -> +X
+    button_down: 12         # 十字キー 下 -> -X
+    button_left: 13         # 十字キー 左 -> +Y
+    button_right: 14        # 十字キー 右 -> -Y
+    axis_pan: 0             # 左スティック 左右 -> パン (手先 yaw)
+    axis_tilt: 1            # 左スティック 上下 -> チルト (J4)
+    pan_sign: 1.0           # 逆に動いたら -1.0
+    tilt_sign: -1.0
+    stick_deadzone: 0.15
+    linear_speed: 0.1      # [m/s]
+    pan_speed: 0.8          # [rad/s]
+    tilt_speed: 0.8         # [rad/s]
+    # 疑似外力 (force_source:=gamepad のとき有効になる)
+    button_fake_force: 9    # L1 (押すと fake_force_max)
+    axis_fake_force: -1     # 軸で指定すると押し込み量に比例
+    trigger_released: 0.0   # トリガー軸: 離したときの値
+    trigger_pressed: 1.0    # トリガー軸: 押し切ったときの値 (符号が逆でも動く)
+    fake_force_max: 5.0     # [N] L1 を押すと一気にこの値になる
+    fake_force_direction: [0.0, -1.0, 0.0]
+    fake_force_frame: tool0

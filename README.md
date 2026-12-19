@@ -1,0 +1,88 @@
+# my_scara_force_control_calculator
+
+4 軸 SCARA を、ゲームパッドの手先速度指令と位置ベースのアドミッタンス制御で動かす ROS 2 パッケージ。
+関節の駆動は [my_scara_robo_controller](https://github.com/gomi-kuzu/my_scara_robo_controller)、
+URDF は [three_d_mouse_leader](https://github.com/gomi-kuzu/three_d_mouse_leader) の `urdf/my_4dof_scara/` を使う。
+
+```
+game_controller_node ─/joy─▶ scara_joy_teleop ─/scara/cmd_twist─▶ scara_cartesian_controller ─/scara/joint_commands─▶ ドライバ
+                                                                       ▲                ▲                                   │
+fsr_force_sensor (Arduino + FSR) ──────/scara/tool_force───────────────┘                └──────/scara/joint_states──────────┘
+```
+
+| ノード | 役割 |
+|---|---|
+| `scara_joy_teleop` | ゲームパッド (左手だけ) → 手先速度指令。L1 で疑似外力も出せる |
+| `scara_cartesian_controller` | 速度指令の積分 + アドミッタンス + 解析 IK → 関節指令 |
+| `fsr_force_sensor` | Arduino UNO の AD 値 → 力 [N] (`WrenchStamped`, tool0 座標) |
+
+## 操作 (PlayStation 配置, 左手)
+
+| 入力 | 動き |
+|---|---|
+| L2 (押している間) | デッドマン。離すと止まる |
+| 十字キー 上 / 下 | +X / −X (ベース座標) |
+| 十字キー 左 / 右 | +Y / −Y |
+| 左スティック 左右 | パン (手先 yaw) |
+| 左スティック 上下 | チルト (J4) |
+| L1 | 疑似外力 (`force_source:=gamepad` のとき) |
+
+ボタン番号は [config/gamepad.yaml](config/gamepad.yaml)。コントローラによって違うことがあるので、
+`ros2 topic echo /joy` で確認して合わせる。右手側は空けてある。
+
+## アドミッタンス制御
+
+手先の指令を `x_cmd = x_ref + e` とし、ずれ `e` (水平 2 軸) を
+
+    M·ë + D·ė + K·e = F_ext
+
+で動かす。`x_ref` はゲームパッドの指令を積分した目標で、外力を受けている間も操作に追従し続ける。
+
+- 力を抜くと `e → 0` で操作の軌道に戻る (`K = 0` にすると押された位置にとどまる)
+- 外力を受けている間は、力に逆らう向きの操作指令を `x_ref` に積まない (`yield_command_to_force`)
+- 外力は tool0 座標で受け取り、ベース座標の水平成分にして使う
+- 可動範囲・特異点 (肘が伸びきる付近)・関節速度の上限で IK が通らないときは `e` を据え置く
+
+既定値 `M = 1 kg, D = 28 N·s/m, K = 200 N/m` (ω ≈ 14 rad/s, ζ ≈ 1, 10 N で 50 mm、上限 40 mm)。
+[config/controller.yaml](config/controller.yaml) で変える。
+
+## 使い方
+
+```bash
+cd ~/ros2_ws/src
+git clone https://github.com/gomi-kuzu/three_d_mouse_leader.git
+git clone https://github.com/gomi-kuzu/my_scara_robo_controller.git
+git clone https://github.com/gomi-kuzu/my_scara_force_control_calculator.git
+cd .. && colcon build && source install/setup.bash
+
+# 実機なし (mock + RViz)
+ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py use_mock:=true
+# L1 で疑似外力を入れてアドミッタンスを試す
+ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py use_mock:=true force_source:=gamepad
+# 実機 + FSR
+ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py force_source:=fsr fsr_port:=/dev/ttyACM0
+```
+
+主な launch 引数: `use_mock`, `force_source` (none / gamepad / fsr), `port` (ICS), `fsr_port`,
+`max_velocity_deg_s`, `stretch`, `stretch_per_joint`, `use_rviz`, `joy_device_id`。
+
+確認用トピック (plotjuggler 等で見る):
+`/scara_cartesian_controller/reference_pose` (操作の目標), `.../command_pose` (実際の指令),
+`.../admittance_offset` (e), `.../force_base` (ベース座標の外力), `/fsr_force_sensor/raw` (AD 値)。
+
+## FSR (Arduino UNO)
+
+[firmware/fsr_reader](firmware/fsr_reader/fsr_reader.ino) を書き込む (115200 bps, 200 Hz)。
+起動直後の 50 サンプルでゼロ点を取るので、その間はセンサに触れない。
+校正手順は [docs/fsr_calibration.md](docs/fsr_calibration.md)。
+
+## ドキュメント
+
+- [運動学とアドミッタンス制御のアルゴリズム](docs/algorithm.md) (数式つき)
+- [FSR の校正](docs/fsr_calibration.md)
+
+## テスト (実機不要)
+
+```bash
+cd src/my_scara_force_control_calculator && python -m pytest -q test
+```

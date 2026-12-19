@@ -1,0 +1,318 @@
+"""SCARA の手先速度指令 + 位置ベースのアドミッタンス制御 -> 関節指令.
+
+    /scara/cmd_twist  (TwistStamped)  linear.x/y [m/s] (ベース座標), angular.z = yaw [rad/s],
+                                      angular.y = J4 チルト [rad/s]
+    /scara/tool_force (WrenchStamped) 手先にかかる外力 [N] (frame_id: tool0 または base_link)
+    /scara/joint_states (JointState)  ドライバからの現在角 (起動時の初期化にだけ使う)
+          │
+          ▼  周期ごとに
+    ① 目標姿勢 x_ref = [x, y, yaw] を速度指令で積分 (J4 は角度で積分)
+    ② 外力をベース座標の水平成分にしてアドミッタンス M·ë + D·ė + K·e = F を 1 周期進める
+    ③ x_cmd = x_ref + e を解析 IK で関節角にし、範囲・特異点・関節速度を確認
+          │
+          ▼
+    /scara/joint_commands (JointState, rad)
+
+③ で解けない/範囲外なら、まず e を据え置いて x_ref だけ進められるか試し、それも駄目なら
+その周期は動かない (アンチワインドアップ: e の速度は捨てる)。
+"""
+
+from __future__ import annotations
+
+import math
+import os
+
+import numpy as np
+import rclpy
+from geometry_msgs.msg import PoseStamped, TwistStamped, Vector3Stamped, WrenchStamped
+from rclpy.node import Node
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import JointState
+
+from .admittance import Admittance
+from .kinematics import ScaraKinematics, wrap
+
+
+def _default_urdf() -> str:
+    try:
+        from ament_index_python.packages import get_package_share_directory
+        return os.path.join(get_package_share_directory('three_d_mouse_leader'),
+                            'urdf', 'my_4dof_scara', 'urdf', 'my_4dof_scara.urdf')
+    except Exception:  # noqa: BLE001
+        return ''
+
+
+class CartesianControllerNode(Node):
+    def __init__(self, **kwargs):
+        super().__init__('scara_cartesian_controller', **kwargs)
+        p = self.declare_parameter
+        p('urdf_path', _default_urdf())
+        p('joint_names', ['J1', 'J2', 'J3', 'J4'])
+        p('state_topic', '/scara/joint_states')
+        p('command_topic', '/scara/joint_commands')
+        p('twist_topic', '/scara/cmd_twist')
+        p('force_topic', '/scara/tool_force')
+        p('base_frame', 'base_link')
+        p('rate', 50.0)
+        p('twist_timeout', 0.3)
+        p('force_timeout', 0.3)
+        p('max_linear_speed', 0.05)          # [m/s] 指令速度の上限
+        p('max_yaw_speed', 1.0)              # [rad/s]
+        p('max_tilt_speed', 1.0)             # [rad/s]
+        p('max_joint_velocity_deg_s', 30.0)  # 指令の関節速度上限 (ドライバと揃える)
+        p('joint_limit_margin_deg', 1.0)
+        p('min_elbow_deg', 5.0)              # 肘角がこれ未満 (伸びきり付近) には入らない
+        # アドミッタンス
+        p('admittance_enabled', True)
+        p('mass', 1.0)                       # [kg]
+        p('damping', 28.0)                   # [N·s/m]
+        p('stiffness', 200.0)                # [N/m] 0 で押された位置にとどまる
+        p('max_offset', 0.04)                # [m] ずれ e の上限
+        p('max_offset_speed', 0.1)           # [m/s]
+        p('force_deadband', 0.3)             # [N] これ以下の力は 0 とみなす
+        p('yield_command_to_force', True)    # 外力を受けている間、力に逆らう向きの操作指令を捨てる
+        p('max_force', 30.0)                 # [N] 入力の上限 (異常値対策)
+
+        g = lambda n: self.get_parameter(n).value  # noqa: E731
+        urdf = g('urdf_path')
+        if not urdf or not os.path.exists(urdf):
+            raise RuntimeError(f'URDF が見つかりません: {urdf!r} (urdf_path を指定してください)')
+        self._names = list(g('joint_names'))
+        self._kin = ScaraKinematics.from_urdf(urdf, joint_names=self._names)
+        self._base_frame = g('base_frame')
+        self._dt = 1.0 / float(g('rate'))
+        self._twist_timeout = float(g('twist_timeout'))
+        self._force_timeout = float(g('force_timeout'))
+        self._max_lin = float(g('max_linear_speed'))
+        self._max_yaw = float(g('max_yaw_speed'))
+        self._max_tilt = float(g('max_tilt_speed'))
+        self._qd_max = math.radians(float(g('max_joint_velocity_deg_s')))
+        self._margin = math.radians(float(g('joint_limit_margin_deg')))
+        self._min_elbow = math.radians(float(g('min_elbow_deg')))
+        self._adm_enabled = bool(g('admittance_enabled'))
+        self._deadband = float(g('force_deadband'))
+        self._yield_cmd = bool(g('yield_command_to_force'))
+        self._max_force = float(g('max_force'))
+        self._adm = Admittance(float(g('mass')), float(g('damping')), float(g('stiffness')),
+                               max_offset=float(g('max_offset')),
+                               max_speed=float(g('max_offset_speed')))
+
+        self._q = None            # 指令中の関節角 (4,)
+        self._x_ref = None        # [x, y, yaw]
+        self._elbow_sign = 1.0
+        self._twist = np.zeros(4)  # vx, vy, yaw rate, tilt rate
+        self._twist_time = None
+        self._force_world = np.zeros(3)
+        self._force_time = None
+        self._blocked_log_time = 0.0
+
+        qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
+                         history=HistoryPolicy.KEEP_LAST, depth=1)
+        self._cmd_pub = self.create_publisher(JointState, g('command_topic'), qos)
+        self._ref_pub = self.create_publisher(PoseStamped, '~/reference_pose', 10)
+        self._cmd_pose_pub = self.create_publisher(PoseStamped, '~/command_pose', 10)
+        self._offset_pub = self.create_publisher(Vector3Stamped, '~/admittance_offset', 10)
+        self._force_pub = self.create_publisher(Vector3Stamped, '~/force_base', 10)
+        self.create_subscription(JointState, g('state_topic'), self._on_state, qos)
+        self.create_subscription(TwistStamped, g('twist_topic'), self._on_twist, 10)
+        self.create_subscription(WrenchStamped, g('force_topic'), self._on_force, 10)
+        self.create_timer(self._dt, self._loop)
+
+        self.get_logger().info(
+            f'URDF: {urdf} / 関節 {self._names} / {1.0 / self._dt:.0f} Hz / '
+            f'アドミッタンス {"有効" if self._adm_enabled else "無効"}: '
+            f'M={self._adm.mass} kg, D={self._adm.damping} N·s/m, K={self._adm.stiffness} N/m '
+            f'(ω={self._adm.natural_frequency:.1f} rad/s, ζ={self._adm.damping_ratio:.2f}), '
+            f'|e|≤{self._adm.max_offset * 1000:.0f} mm')
+        self.get_logger().info(f'{g("state_topic")} を待っています...')
+
+    # ── 入力 ────────────────────────────────────────────────────────────
+    def _now(self) -> float:
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def _on_state(self, msg: JointState):
+        if self._q is not None:
+            return
+        pos = dict(zip(msg.name, msg.position))
+        if not all(n in pos for n in self._names):
+            return
+        q = np.array([pos[n] for n in self._names], dtype=float)
+        self._q = q
+        self._x_ref = self._kin.fk(q)
+        el = self._kin.elbow(q)
+        self._elbow_sign = 1.0 if el >= 0.0 else -1.0
+        self.get_logger().info(
+            f'初期姿勢: q=[{", ".join(f"{math.degrees(v):.1f}" for v in q)}] deg, '
+            f'手先 x={self._x_ref[0] * 1000:.1f} mm, y={self._x_ref[1] * 1000:.1f} mm, '
+            f'yaw={math.degrees(self._x_ref[2]):.1f} deg, 肘 {math.degrees(el):+.1f} deg')
+        if abs(el) < self._min_elbow:
+            self.get_logger().warn('起動姿勢が特異点 (伸びきり) に近いため、伸ばす方向には動きません')
+
+    def _on_twist(self, msg: TwistStamped):
+        t = msg.twist
+        self._twist = np.array([t.linear.x, t.linear.y, t.angular.z, t.angular.y], dtype=float)
+        self._twist_time = self._now()
+
+    def _on_force(self, msg: WrenchStamped):
+        f = np.array([msg.wrench.force.x, msg.wrench.force.y, msg.wrench.force.z], dtype=float)
+        n = float(np.linalg.norm(f))
+        if not math.isfinite(n):
+            return
+        if n > self._max_force:
+            f *= self._max_force / n
+        frame = msg.header.frame_id
+        if frame in ('', self._base_frame):
+            fw = f
+        elif frame == 'tool0':
+            if self._q is None:
+                return
+            fw = self._kin.tool_rotation(self._q) @ f
+        else:
+            self.get_logger().warn(f'未対応の frame_id: {frame} (tool0 か {self._base_frame})',
+                                   throttle_duration_sec=5.0)
+            return
+        self._force_world = fw
+        self._force_time = self._now()
+
+    # ── 制御周期 ────────────────────────────────────────────────────────
+    def _solve(self, pose, q4):
+        """姿勢 -> 関節角. 範囲外・特異点付近なら None."""
+        q3 = self._kin.ik(pose, self._elbow_sign, self._q[:3])
+        if q3 is None:
+            return None
+        q = np.append(q3, q4)
+        if not self._kin.within_limits(q, self._margin):
+            return None
+        if abs(self._kin.elbow(q)) < self._min_elbow:
+            return None
+        return q
+
+    def _loop(self):
+        if self._q is None:
+            return
+        now = self._now()
+        dt = self._dt
+
+        # ① 操作指令
+        v = np.zeros(4)
+        if self._twist_time is not None and now - self._twist_time < self._twist_timeout:
+            v = self._twist.copy()
+        lin = float(np.hypot(v[0], v[1]))
+        if lin > self._max_lin:
+            v[:2] *= self._max_lin / lin
+        v[2] = float(np.clip(v[2], -self._max_yaw, self._max_yaw))
+        v[3] = float(np.clip(v[3], -self._max_tilt, self._max_tilt))
+
+        # ② アドミッタンス
+        f = np.zeros(2)
+        if (self._adm_enabled and self._force_time is not None
+                and now - self._force_time < self._force_timeout):
+            f = self._force_world[:2].copy()
+            fn = float(np.linalg.norm(f))
+            f = f * (max(0.0, fn - self._deadband) / fn) if fn > 1e-9 else np.zeros(2)
+        e_new, ve_new = self._adm.step(f, dt)
+        if not self._adm_enabled:
+            e_new, ve_new = self._adm.e, self._adm.v
+
+        # 力に逆らう向きの操作指令は、外力を受けている間は x_ref に積まない.
+        # (積むと e が x_ref の前進を打ち消し続け、力を抜いた瞬間に溜まった分へ一気に戻る)
+        fn = float(np.linalg.norm(f))
+        if self._adm_enabled and self._yield_cmd and fn > 1e-9:
+            u = f / fn
+            against = float(v[:2] @ u)
+            if against < 0.0:
+                v[:2] -= against * u
+
+        x_ref_new = self._x_ref + np.array([v[0] * dt, v[1] * dt, v[2] * dt])
+        x_ref_new[2] = wrap(x_ref_new[2])
+        q4_new = float(np.clip(self._q[3] + v[3] * dt,
+                               self._kin.lower[3] + self._margin, self._kin.upper[3] - self._margin))
+
+        def cmd_pose(xr, e):
+            return np.array([xr[0] + e[0], xr[1] + e[1], xr[2]])
+
+        # ③ IK. 解けなければ e を据え置き -> 指令も据え置き の順に縮退
+        q = self._solve(cmd_pose(x_ref_new, e_new), q4_new)
+        accepted_e = q is not None
+        if q is None:
+            self._adm.hold()
+            e_new, ve_new = self._adm.e, self._adm.v
+            q = self._solve(cmd_pose(x_ref_new, e_new), q4_new)
+        if q is None:
+            x_ref_new = self._x_ref.copy()
+            q = self._solve(cmd_pose(x_ref_new, e_new), q4_new)
+            if q is None:
+                q = np.append(self._q[:3], q4_new)  # 現状維持 (J4 だけ動かす)
+            if np.any(v[:3] != 0.0) and now - self._blocked_log_time > 2.0:
+                self._blocked_log_time = now
+                self.get_logger().warn('可動範囲 / 特異点の手前で停止しています')
+
+        # 関節速度の上限: 超える場合は手先の移動量ごと縮める
+        dq = q - self._q
+        peak = float(np.max(np.abs(dq))) / dt
+        if peak > self._qd_max > 0.0:
+            s = self._qd_max / peak
+            x_ref_new = self._x_ref + s * np.array([
+                x_ref_new[0] - self._x_ref[0], x_ref_new[1] - self._x_ref[1],
+                wrap(x_ref_new[2] - self._x_ref[2])])
+            e_new = self._adm.e + s * (e_new - self._adm.e)
+            ve_new = ve_new * s
+            q4_new = self._q[3] + s * (q4_new - self._q[3])
+            q2 = self._solve(cmd_pose(x_ref_new, e_new), q4_new)
+            q = q2 if q2 is not None else self._q + dq * s
+
+        self._x_ref = x_ref_new
+        if accepted_e:
+            self._adm.commit(e_new, ve_new)
+        self._q = q
+        self._publish(q, x_ref_new, f)
+
+    # ── 出力 ────────────────────────────────────────────────────────────
+    def _publish(self, q, x_ref, f):
+        stamp = self.get_clock().now().to_msg()
+        js = JointState()
+        js.header.stamp = stamp
+        js.name = list(self._names)
+        js.position = [float(v) for v in q]
+        self._cmd_pub.publish(js)
+
+        def pose_msg(x):
+            m = PoseStamped()
+            m.header.stamp = stamp
+            m.header.frame_id = self._base_frame
+            m.pose.position.x, m.pose.position.y = float(x[0]), float(x[1])
+            m.pose.position.z = 0.0
+            m.pose.orientation.z = math.sin(x[2] / 2.0)
+            m.pose.orientation.w = math.cos(x[2] / 2.0)
+            return m
+
+        self._ref_pub.publish(pose_msg(x_ref))
+        self._cmd_pose_pub.publish(pose_msg(self._kin.fk(q)))
+        off = Vector3Stamped()
+        off.header.stamp = stamp
+        off.header.frame_id = self._base_frame
+        off.vector.x, off.vector.y = float(self._adm.e[0]), float(self._adm.e[1])
+        self._offset_pub.publish(off)
+        fm = Vector3Stamped()
+        fm.header = off.header
+        fm.vector.x, fm.vector.y = float(f[0]), float(f[1])
+        self._force_pub.publish(fm)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = None
+    try:
+        node = CartesianControllerNode()
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

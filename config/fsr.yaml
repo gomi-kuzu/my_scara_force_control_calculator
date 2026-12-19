@@ -1,0 +1,17 @@
+fsr_force_sensor:
+  ros__parameters:
+    port: /dev/ttyACM0
+    baudrate: 115200                # firmware/fsr_reader と合わせる (試運転スケッチなら 9600)
+    sensor_frame: tool0
+    force_direction: [0.0, -1.0, 0.0]   # センサ面を押す力の向き (tool0 座標)
+    # 校正表: ゼロ点補正後の AD 値 -> 力 [N]。既知の重りで実測して置き換える (docs/fsr_calibration.md)
+    # 実測 (2026-12-19): 510k 基板抵抗に 10k を並列 (合成 約 9.8 kΩ)、水入りペットボトルを載せて計測
+    #   荷重 [g]: 0,   100,   200,   500,   1000,  2000
+    #   AD 値   : 0,   120,   265,   540,   665,   755
+    # 755 を超えた分は 19.6 N (2 kgf) で頭打ちになる (np.interp の端点保持)
+    calib_adc: [0.0, 120.0, 265.0, 540.0, 665.0, 755.0]
+    calib_force: [0.0, 0.981, 1.962, 4.903, 9.807, 19.613]
+    zero_on_start: true
+    zero_samples: 50
+    cutoff_hz: 10.0
+    deadband: 0.3                   # [N]

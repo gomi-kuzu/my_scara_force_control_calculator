@@ -1,0 +1,208 @@
+"""ゲームパッド (PlayStation 配置, 左手だけ) -> SCARA の手先速度指令.
+
+既定の割り当て (joy パッケージの game_controller_node の標準配置。
+joy_node と違い、コントローラの機種によらず同じ番号になる):
+    L2 (押している間だけ有効) : デッドマン
+    十字キー 上/下            : +X / -X (ベース座標)
+    十字キー 左/右            : +Y / -Y
+    左スティック 左右          : パン (手先 yaw)
+    左スティック 上下          : チルト (J4)
+    L1 (任意)                 : 疑似的な外力 (センサの代わりにアドミッタンスを試す)
+
+安全策: デッドマンを押した瞬間にすでに入っている操作入力 (十字キー・スティック) は、
+一度中立に戻るまで無視する。押した瞬間に勝手に動き出すのを防ぐ。無視した入力はログに出す。
+
+L2 などのトリガーは game_controller_node では軸として届くので、デッドマンと疑似外力は
+ボタン (button_*) と軸 (axis_*) のどちらでも指定できる。使わない方は -1 にする。
+
+ボタン・軸の番号はコントローラやドライバで変わることがあるので、
+`ros2 topic echo /joy` で確認して config/gamepad.yaml を合わせる。
+右手側のボタンは使っていない (後で別の役割を割り当てる余地)。
+"""
+
+from __future__ import annotations
+
+import rclpy
+from geometry_msgs.msg import TwistStamped, WrenchStamped
+from rclpy.node import Node
+from sensor_msgs.msg import Joy
+
+
+class JoyTeleopNode(Node):
+    def __init__(self, **kwargs):
+        super().__init__('scara_joy_teleop', **kwargs)
+        p = self.declare_parameter
+        p('joy_topic', '/joy')
+        p('twist_topic', '/scara/cmd_twist')
+        p('rate', 30.0)
+        p('joy_timeout', 0.5)
+        p('require_deadman', True)
+        p('button_deadman', -1)       # ボタンで指定する場合 (L1 = 9)
+        p('axis_deadman', 4)          # 軸で指定する場合 (L2 = 4)
+        p('trigger_threshold', 0.5)   # トリガーをこの割合以上押したら「押している」
+        p('button_up', 11)
+        p('button_down', 12)
+        p('button_left', 13)
+        p('button_right', 14)
+        p('axis_pan', 0)              # 左スティック 左右
+        p('axis_tilt', 1)             # 左スティック 上下
+        p('pan_sign', 1.0)            # 逆に動くなら -1
+        p('tilt_sign', 1.0)
+        p('stick_deadzone', 0.15)
+        p('linear_speed', 0.02)       # [m/s] 十字キー
+        p('pan_speed', 0.5)           # [rad/s] スティック最大
+        p('tilt_speed', 0.5)          # [rad/s]
+        p('base_frame', 'base_link')
+        # 疑似外力
+        p('fake_force_enabled', False)
+        p('force_topic', '/scara/tool_force')
+        p('button_fake_force', 9)     # L1 (押すと fake_force_max)
+        p('axis_fake_force', -1)      # 軸で指定すると押し込み量に比例
+        p('trigger_released', 0.0)    # 離しているときの軸の値
+        p('trigger_pressed', 1.0)     # 押し切ったときの軸の値 (符号が逆でも動く)
+        p('fake_force_max', 10.0)     # [N]
+        p('fake_force_direction', [0.0, -1.0, 0.0])
+        p('fake_force_frame', 'tool0')
+
+        g = lambda n: self.get_parameter(n).value  # noqa: E731
+        self._cfg = {n: g(n) for n in (
+            'require_deadman', 'button_deadman', 'axis_deadman', 'trigger_threshold',
+            'button_fake_force', 'button_up', 'button_down', 'button_left',
+            'button_right', 'axis_pan', 'axis_tilt', 'pan_sign', 'tilt_sign', 'stick_deadzone',
+            'linear_speed', 'pan_speed', 'tilt_speed', 'base_frame', 'fake_force_enabled',
+            'axis_fake_force', 'trigger_released', 'trigger_pressed', 'fake_force_max',
+            'fake_force_direction', 'fake_force_frame', 'joy_timeout')}
+        self._joy = None
+        self._joy_time = None
+        self._was_enabled = False
+        self._latched = set()      # 中立に戻るまで無視する入力
+        self._twist_pub = self.create_publisher(TwistStamped, g('twist_topic'), 10)
+        self._force_pub = (self.create_publisher(WrenchStamped, g('force_topic'), 10)
+                           if self._cfg['fake_force_enabled'] else None)
+        self.create_subscription(Joy, g('joy_topic'), self._on_joy, 10)
+        self.create_timer(1.0 / float(g('rate')), self._loop)
+        c = self._cfg
+        def which(button, axis):
+            return ' / '.join(([f'ボタン {button}'] if button >= 0 else [])
+                              + ([f'軸 {axis}'] if axis >= 0 else [])) or '未設定'
+        deadman = which(c['button_deadman'], c['axis_deadman']) if c['require_deadman'] else 'なし'
+        fake = (f'{which(c["button_fake_force"], c["axis_fake_force"])}, '
+                f'最大 {c["fake_force_max"]} N' if c['fake_force_enabled'] else '無効')
+        self.get_logger().info(
+            f'デッドマン: {deadman}, 十字キー {c["linear_speed"] * 1000:.0f} mm/s, '
+            f'パン/チルト {c["pan_speed"]}/{c["tilt_speed"]} rad/s, 疑似外力: {fake}')
+
+    def _now(self) -> float:
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def _on_joy(self, msg: Joy):
+        self._joy = msg
+        self._joy_time = self._now()
+
+    @staticmethod
+    def _button(msg: Joy, i: int) -> bool:
+        return 0 <= i < len(msg.buttons) and msg.buttons[i] != 0
+
+    @staticmethod
+    def _axis(msg: Joy, i: int, default: float = 0.0) -> float:
+        return float(msg.axes[i]) if 0 <= i < len(msg.axes) else default
+
+    def _trigger(self, msg: Joy, i: int) -> float:
+        """トリガー軸の押し込み量 0〜1 (軸の符号はドライバで違うので絶対値で見る)."""
+        if i < 0:
+            return 0.0
+        rel, prs = self._cfg['trigger_released'], self._cfg['trigger_pressed']
+        if prs == rel:
+            return 0.0
+        t = self._axis(msg, i, rel)
+        return min(1.0, max(0.0, abs(t - rel) / abs(prs - rel)))
+
+    def _stick(self, value: float) -> float:
+        dz = self._cfg['stick_deadzone']
+        if abs(value) <= dz:
+            return 0.0
+        return (abs(value) - dz) / (1.0 - dz) * (1.0 if value > 0 else -1.0)
+
+    def _deadman(self, msg: Joy) -> bool:
+        c = self._cfg
+        return (not c['require_deadman'] or self._button(msg, c['button_deadman'])
+                or self._trigger(msg, c['axis_deadman']) >= c['trigger_threshold'])
+
+    def _inputs(self, msg: Joy) -> dict:
+        """操作入力の生の値 (ラッチ前). キー: up/down/left/right/pan/tilt."""
+        c = self._cfg
+        b = lambda i: float(self._button(msg, i))  # noqa: E731
+        return {
+            'up': b(c['button_up']), 'down': b(c['button_down']),
+            'left': b(c['button_left']), 'right': b(c['button_right']),
+            'pan': self._stick(self._axis(msg, c['axis_pan'])),
+            'tilt': self._stick(self._axis(msg, c['axis_tilt'])),
+        }
+
+    def compute(self, msg: Joy):
+        """Joy -> (vx, vy, yaw rate, tilt rate, fake force [N])."""
+        c = self._cfg
+        enabled = self._deadman(msg)
+        inp = self._inputs(msg)
+        if enabled and not self._was_enabled:
+            # デッドマンを押した瞬間に入っている入力は、中立に戻るまで無視する
+            self._latched = {k for k, v in inp.items() if v != 0.0}
+            if self._latched:
+                self.get_logger().warn(
+                    f'デッドマン ON 時に入力が中立でないため、中立に戻るまで無視します: '
+                    f'{sorted(self._latched)} / axes={[round(a, 3) for a in msg.axes]} '
+                    f'buttons={list(msg.buttons)}')
+        self._was_enabled = enabled
+        self._latched = {k for k in self._latched if inp[k] != 0.0}
+        for k in self._latched:
+            inp[k] = 0.0
+        vx = vy = wz = wt = 0.0
+        if enabled:
+            vx = c['linear_speed'] * (inp['up'] - inp['down'])
+            vy = c['linear_speed'] * (inp['left'] - inp['right'])
+            wz = c['pan_speed'] * c['pan_sign'] * inp['pan']
+            wt = c['tilt_speed'] * c['tilt_sign'] * inp['tilt']
+        force = 0.0
+        if c['fake_force_enabled']:
+            pressed = self._button(msg, c['button_fake_force'])
+            ratio = 1.0 if pressed else self._trigger(msg, c['axis_fake_force'])
+            force = c['fake_force_max'] * ratio
+        return vx, vy, wz, wt, force
+
+    def _loop(self):
+        stamp = self.get_clock().now().to_msg()
+        vx = vy = wz = wt = force = 0.0
+        if self._joy is not None and self._now() - self._joy_time < self._cfg['joy_timeout']:
+            vx, vy, wz, wt, force = self.compute(self._joy)
+        else:
+            self._was_enabled = False   # 途絶したら次の入力でもう一度中立を確認する
+        tw = TwistStamped()
+        tw.header.stamp = stamp
+        tw.header.frame_id = self._cfg['base_frame']
+        tw.twist.linear.x, tw.twist.linear.y = vx, vy
+        tw.twist.angular.z, tw.twist.angular.y = wz, wt
+        self._twist_pub.publish(tw)
+        if self._force_pub is not None:
+            d = self._cfg['fake_force_direction']
+            w = WrenchStamped()
+            w.header.stamp = stamp
+            w.header.frame_id = self._cfg['fake_force_frame']
+            w.wrench.force.x, w.wrench.force.y, w.wrench.force.z = (float(force * v) for v in d)
+            self._force_pub.publish(w)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = JoyTeleopNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

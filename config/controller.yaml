@@ -1,0 +1,21 @@
+scara_cartesian_controller:
+  ros__parameters:
+    rate: 50.0
+    max_linear_speed: 0.05          # [m/s]
+    max_yaw_speed: 1.0              # [rad/s]
+    max_tilt_speed: 1.0             # [rad/s]
+    max_joint_velocity_deg_s: 30.0  # ドライバの max_velocity_deg_s と揃える (launch で上書き)
+    joint_limit_margin_deg: 1.0
+    min_elbow_deg: 5.0              # 肘角 (J2 + 45°) がこれ未満 = 伸びきり付近には入らない
+    # 位置ベースのアドミッタンス  M·ë + D·ė + K·e = F
+    #   ω = sqrt(K/M), ζ = D / (2·sqrt(K·M))   既定: ω ≈ 14 rad/s, ζ ≈ 1 (臨界減衰)
+    #   静的なずれ = F / K  (10 N で 50 mm -> max_offset で 40 mm に制限)
+    admittance_enabled: true
+    mass: 1.0                       # [kg]
+    damping: 28.0                   # [N·s/m]
+    stiffness: 200.0                # [N/m]  0 にすると押された位置にとどまる
+    max_offset: 0.04                # [m]
+    max_offset_speed: 0.1           # [m/s]
+    force_deadband: 0.3             # [N]
+    yield_command_to_force: true    # 外力を受けている間、力に逆らう向きの操作指令を捨てる (docs/algorithm.md 5.4)
+    max_force: 30.0                 # [N]
