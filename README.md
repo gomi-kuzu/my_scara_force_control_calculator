@@ -78,7 +78,7 @@ ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py force_sour
 
 ## ドキュメント
 
-- [運動学とアドミッタンス制御のアルゴリズム](docs/algorithm.md) (数式つき)
+- [アルゴリズムまわり](docs/algorithm.md) 
 - [FSR の校正](docs/fsr_calibration.md)
 
 ## テスト (実機不要)
