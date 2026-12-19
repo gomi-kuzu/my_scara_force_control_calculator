@@ -12,8 +12,8 @@ scara_cartesian_controller:
     #   静的なずれ = F / K  (10 N で 50 mm -> max_offset で 40 mm に制限)
     admittance_enabled: true
     mass: 1.0                       # [kg]
-    damping: 28.0                   # [N·s/m]
-    stiffness: 200.0                # [N/m]  0 にすると押された位置にとどまる
+    damping: 20.0                   # [N·s/m]
+    stiffness: 100.0                # [N/m]  0 にすると押された位置にとどまる
     max_offset: 0.04                # [m]
     max_offset_speed: 0.1           # [m/s]
     force_deadband: 0.3             # [N]
