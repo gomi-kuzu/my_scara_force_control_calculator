@@ -9,6 +9,8 @@ joy_node と違い、コントローラの機種によらず同じ番号にな�
     左スティック 上下          : チルト (J4)
     SELECT/SHARE (L2 と同時に押し続ける) : 基本姿勢へゆっくり戻る
     L1 (任意)                 : 疑似的な外力 (センサの代わりにアドミッタンスを試す)
+  右手 (データ収集。scara_bag_recorder のサービスを呼ぶ。デッドマン不要):
+    ○ (B)  : 記録の開始 / 停止       △ (Y)  : 直前のエピソードを成功    × (A)  : 直前のエピソードを失敗
 
 安全策: デッドマンを押した瞬間にすでに入っている操作入力 (十字キー・スティック・復帰ボタン) は、
 一度中立に戻るまで無視する。押した瞬間に勝手に動き出すのを防ぐ。無視した入力はログに出す。
@@ -18,7 +20,7 @@ L2 などのトリガーは game_controller_node では軸として届くので�
 
 ボタン・軸の番号はコントローラやドライバで変わることがあるので、
 `ros2 topic echo /joy` で確認して config/gamepad.yaml を合わせる。
-右手側のボタンは使っていない (後で別の役割を割り当てる余地)。
+右手側のボタンはデータ収集の操作に使う (使わないなら番号を -1 にする)。
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from geometry_msgs.msg import TwistStamped, WrenchStamped
 from rclpy.node import Node
 from sensor_msgs.msg import Joy
 from std_msgs.msg import Bool
+from std_srvs.srv import Trigger
 
 
 class JoyTeleopNode(Node):
@@ -67,6 +70,11 @@ class JoyTeleopNode(Node):
         p('fake_force_max', 10.0)     # [N]
         p('fake_force_direction', [0.0, -1.0, 0.0])
         p('fake_force_frame', 'tool0')
+        # データ収集 (右手)
+        p('recorder_node', '/scara_bag_recorder')
+        p('button_record_toggle', 1)   # ○ (SDL B)
+        p('button_mark_success', 3)    # △ (SDL Y)
+        p('button_mark_failure', 0)    # × (SDL A)
 
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self._cfg = {n: g(n) for n in (
@@ -82,6 +90,15 @@ class JoyTeleopNode(Node):
         self._latched = set()      # 中立に戻るまで無視する入力
         self._twist_pub = self.create_publisher(TwistStamped, g('twist_topic'), 10)
         self._home_pub = self.create_publisher(Bool, g('home_topic'), 10)
+        rec = g('recorder_node').rstrip('/')
+        self._rec_buttons = {}
+        for param, srv in (('button_record_toggle', 'toggle_episode'),
+                           ('button_mark_success', 'mark_last_success'),
+                           ('button_mark_failure', 'mark_last_failure')):
+            idx = int(g(param))
+            if idx >= 0:
+                self._rec_buttons[idx] = self.create_client(Trigger, f'{rec}/{srv}')
+        self._rec_prev = {i: False for i in self._rec_buttons}
         self._force_pub = (self.create_publisher(WrenchStamped, g('force_topic'), 10)
                            if self._cfg['fake_force_enabled'] else None)
         self.create_subscription(Joy, g('joy_topic'), self._on_joy, 10)
@@ -177,12 +194,33 @@ class JoyTeleopNode(Node):
             force = c['fake_force_max'] * ratio
         return vx, vy, wz, wt, force, home
 
+    def _record_buttons(self, msg: Joy):
+        """右手のボタン: 押した瞬間に 1 回だけレコーダーのサービスを呼ぶ."""
+        for i, cli in self._rec_buttons.items():
+            pressed = self._button(msg, i)
+            if pressed and not self._rec_prev[i]:
+                if not cli.service_is_ready():
+                    self.get_logger().warn(f'{cli.srv_name} がありません (scara_bag_recorder を起動していない?)')
+                else:
+                    fut = cli.call_async(Trigger.Request())
+                    fut.add_done_callback(self._on_record_reply)
+            self._rec_prev[i] = pressed
+
+    def _on_record_reply(self, fut):
+        try:
+            r = fut.result()
+        except Exception as e:  # noqa: BLE001
+            self.get_logger().error(f'レコーダーの呼び出しに失敗: {e}')
+            return
+        (self.get_logger().info if r.success else self.get_logger().warn)(f'[記録] {r.message}')
+
     def _loop(self):
         stamp = self.get_clock().now().to_msg()
         vx = vy = wz = wt = force = 0.0
         home = False
         if self._joy is not None and self._now() - self._joy_time < self._cfg['joy_timeout']:
             vx, vy, wz, wt, force, home = self.compute(self._joy)
+            self._record_buttons(self._joy)
         else:
             self._was_enabled = False   # 途絶したら次の入力でもう一度中立を確認する
         tw = TwistStamped()

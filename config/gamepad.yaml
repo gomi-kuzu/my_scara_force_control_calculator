@@ -30,3 +30,8 @@ scara_joy_teleop:
     fake_force_max: 5.0     # [N] L1 を押すと一気にこの値になる
     fake_force_direction: [0.0, -1.0, 0.0]
     fake_force_frame: tool0
+    # データ収集 (右手。scara_bag_recorder のサービスを呼ぶ。-1 で無効)
+    recorder_node: /scara_bag_recorder
+    button_record_toggle: 1   # ○ (SDL B): 記録の開始 / 停止
+    button_mark_success: 3    # △ (SDL Y): 直前のエピソードを成功
+    button_mark_failure: 0    # × (SDL A): 直前のエピソードを失敗

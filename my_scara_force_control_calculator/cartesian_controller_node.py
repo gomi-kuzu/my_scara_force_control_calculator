@@ -13,6 +13,8 @@
           │
           ▼
     /scara/joint_commands (JointState, rad)
+    ~/reference_joint_states (JointState, rad)  アドミッタンスのずれ e を除いた操作の目標 (x_ref, q4) の関節角
+                                               (学習データの action 候補。e を含む指令は /scara/joint_commands)
 
 ③ で解けない/範囲外なら、まず e を据え置いて x_ref だけ進められるか試し、それも駄目なら
 その周期は動かない (アンチワインドアップ: e の速度は捨てる)。
@@ -126,6 +128,8 @@ class CartesianControllerNode(Node):
                          history=HistoryPolicy.KEEP_LAST, depth=1)
         self._cmd_pub = self.create_publisher(JointState, g('command_topic'), qos)
         self._ref_pub = self.create_publisher(PoseStamped, '~/reference_pose', 10)
+        self._ref_js_pub = self.create_publisher(JointState, '~/reference_joint_states', 10)
+        self._q_ref = None
         self._cmd_pose_pub = self.create_publisher(PoseStamped, '~/command_pose', 10)
         self._offset_pub = self.create_publisher(Vector3Stamped, '~/admittance_offset', 10)
         self._force_pub = self.create_publisher(Vector3Stamped, '~/force_base', 10)
@@ -326,6 +330,11 @@ class CartesianControllerNode(Node):
         if accepted_e:
             self._adm.commit(e_new, ve_new)
         self._q = q
+        q3_ref = self._kin.ik(x_ref_new, self._elbow_sign, q[:3])
+        if q3_ref is not None:
+            self._q_ref = np.append(q3_ref, q[3])
+        elif self._q_ref is None:
+            self._q_ref = q.copy()
         self._publish(q, x_ref_new, f)
 
     # ── 出力 ────────────────────────────────────────────────────────────
@@ -336,6 +345,11 @@ class CartesianControllerNode(Node):
         js.name = list(self._names)
         js.position = [float(v) for v in q]
         self._cmd_pub.publish(js)
+        ref = JointState()
+        ref.header.stamp = stamp
+        ref.name = list(self._names)
+        ref.position = [float(v) for v in self._q_ref]
+        self._ref_js_pub.publish(ref)
 
         def pose_msg(x):
             m = PoseStamped()

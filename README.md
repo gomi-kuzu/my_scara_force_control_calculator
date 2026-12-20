@@ -15,6 +15,7 @@ fsr_force_sensor (Arduino + FSR) ──────/scara/tool_force────
 | `scara_joy_teleop` | ゲームパッド (左手だけ) → 手先速度指令。L1 で疑似外力も出せる |
 | `scara_cartesian_controller` | 速度指令の積分 + アドミッタンス + 解析 IK → 関節指令 |
 | `fsr_force_sensor` | Arduino UNO の AD 値 → 力 [N] (`WrenchStamped`, tool0 座標) |
+| `scara_bag_recorder` | 学習データの記録 (1 エピソード = 1 MCAP bag + メタデータ) |
 
 ## 操作 (PlayStation 配置, 左手)
 
@@ -29,7 +30,15 @@ fsr_force_sensor (Arduino + FSR) ──────/scara/tool_force────
 | L1 | 疑似外力 (`force_source:=gamepad` のとき) |
 
 ボタン番号は [config/gamepad.yaml](config/gamepad.yaml)。コントローラによって違うことがあるので、
-`ros2 topic echo /joy` で確認して合わせる。右手側は空けてある。
+`ros2 topic echo /joy` で確認して合わせる。
+
+右手側はデータ収集の操作 (`scara_bag_recorder` を起動しているとき):
+
+| 入力 | 動き |
+|---|---|
+| ○ | 記録の開始 / 停止 |
+| △ | 直前のエピソードを成功にする |
+| × | 直前のエピソードを失敗にする |
 
 ## アドミッタンス制御
 
@@ -81,6 +90,7 @@ ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py force_sour
 
 - [アルゴリズムまわり](docs/algorithm.md) 
 - [FSR の校正](docs/fsr_calibration.md)
+- [学習データの収集 (rosbag)](docs/data_collection.md)
 
 ## テスト (実機不要)
 

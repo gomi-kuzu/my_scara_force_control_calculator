@@ -7,6 +7,8 @@
     ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py use_mock:=true force_source:=gamepad
     # 実機 + FSR
     ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py force_source:=fsr fsr_port:=/dev/ttyACM0
+    # 手先カメラも起動 (my_scara_robo_controller の config/wrist_camera.yaml の設定を入れてから配信)
+    ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py force_source:=fsr use_camera:=true
 
 force_source: none (外力なし) / gamepad (L1 で疑似外力) / fsr (Arduino + FSR)
 """
@@ -52,6 +54,10 @@ def generate_launch_description():
         DeclareLaunchArgument('controller_params', default_value=cfg('controller.yaml')),
         DeclareLaunchArgument('gamepad_params', default_value=cfg('gamepad.yaml')),
         DeclareLaunchArgument('fsr_params', default_value=cfg('fsr.yaml')),
+        DeclareLaunchArgument('use_camera', default_value='false',
+                              description='true: 手先カメラを起動 (/scara/camera/wrist/image_raw/compressed)'),
+        DeclareLaunchArgument('camera_params', default_value=os.path.join(
+            driver_dir, 'config', 'wrist_camera.yaml')),
     ]
 
     force_is = lambda v: IfCondition(PythonExpression(  # noqa: E731
@@ -82,6 +88,12 @@ def generate_launch_description():
         name='fsr_force_sensor', output='screen',
         parameters=[L('fsr_params'), {'port': L('fsr_port')}],
         condition=force_is('fsr'),
+    )
+
+    camera = Node(
+        package='my_scara_robo_controller', executable='scara_camera',
+        name='wrist_camera', output='screen', parameters=[L('camera_params')],
+        condition=IfCondition(L('use_camera')),
     )
 
     driver = GroupAction([IncludeLaunchDescription(
@@ -123,4 +135,4 @@ def generate_launch_description():
         condition=IfCondition(L('use_rviz')),
     )
 
-    return LaunchDescription(args + [joy, teleop, controller, fsr, driver, mock, rsp, rviz])
+    return LaunchDescription(args + [joy, teleop, controller, fsr, camera, driver, mock, rsp, rviz])
