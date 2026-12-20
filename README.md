@@ -25,6 +25,7 @@ fsr_force_sensor (Arduino + FSR) ──────/scara/tool_force────
 | 十字キー 左 / 右 | +Y / −Y |
 | 左スティック 左右 | パン (手先 yaw) |
 | 左スティック 上下 | チルト (J4) |
+| SELECT / SHARE (L2 と同時に押し続ける) | 基本姿勢 (既定 73, 71.5, −1.5, 0 deg) へゆっくり戻る。他の操作より優先 |
 | L1 | 疑似外力 (`force_source:=gamepad` のとき) |
 
 ボタン番号は [config/gamepad.yaml](config/gamepad.yaml)。コントローラによって違うことがあるので、

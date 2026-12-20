@@ -7,6 +7,13 @@ scara_cartesian_controller:
     max_joint_velocity_deg_s: 30.0  # ドライバの max_velocity_deg_s と揃える (launch で上書き)
     joint_limit_margin_deg: 1.0
     min_elbow_deg: 5.0              # 肘角 (J2 + 45°) がこれ未満 = 伸びきり付近には入らない
+    # 基本姿勢への復帰 (ゲームパッドの SELECT/SHARE を L2 と同時に押している間)
+    # 手先 (125, 6) mm, yaw 0 (棒が真正面 +X)。手前に引いた姿勢から前に伸ばして作業する前提:
+    #   前 +71 mm / 後ろ -20 mm / 左 +130 mm / 右 -28 mm (2026-12-20 検討)
+    #   右が狭いのは勾玉の内側のくぼみ。前に 8 mm 以上出れば右も 120 mm 以上動ける
+    #   y = +6 mm は前方の作業域の左右中心 (どの奥行きでも +6.3 mm = 手先の横オフセット 6.55 mm 分)
+    home_joint_positions_deg: [73.0, 71.5, -1.5, 0.0]
+    home_speed_deg_s: 10.0          # 最も大きく動く関節の速度 (全関節が同時に着く)
     # 位置ベースのアドミッタンス  M·ë + D·ė + K·e = F
     #   ω = sqrt(K/M), ζ = D / (2·sqrt(K·M))   既定: ω ≈ 14 rad/s, ζ ≈ 1 (臨界減衰)
     #   静的なずれ = F / K  (10 N で 50 mm -> max_offset で 40 mm に制限)

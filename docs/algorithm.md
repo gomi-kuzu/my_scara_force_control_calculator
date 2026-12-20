@@ -239,6 +239,26 @@ $$
 関節ごとに別々に制限すると手先が狙った方向からずれるが、手先の移動量ごと縮めれば方向は保たれる。
 特異点の近くでは手先の小さな移動にも大きな関節速度が必要になるので、この制限で自然に遅くなる。
 
+### 4.5 基本姿勢への復帰
+
+復帰の指令 (`/scara/home_request`) が来ている間は、速度指令の代わりに 4.1 の $(\boldsymbol{x}_\text{ref}, q_4)$ を
+基本姿勢 $\boldsymbol{q}_\text{home}$ へ **関節空間で** 近づける。
+アドミッタンスのずれ $\boldsymbol{e}$ を除いた参照の関節角 $\boldsymbol{q}_\text{ref} = (\text{IK}(\boldsymbol{x}_\text{ref}), q_4)$ から
+
+$$
+\Delta\boldsymbol{q} = \boldsymbol{q}_\text{home} - \boldsymbol{q}_\text{ref},\qquad
+\boldsymbol{q}_\text{ref}' = \boldsymbol{q}_\text{ref}
+  + \min\!\left(1,\ \frac{\dot q_\text{home}\,\Delta t}{\max_i |\Delta q_i|}\right)\Delta\boldsymbol{q},\qquad
+\boldsymbol{x}_\text{ref}' = \text{FK}(\boldsymbol{q}_\text{ref}')
+$$
+
+($\dot q_\text{home}$ は既定 10 deg/s)。全関節を同じ比率で動かすので、全関節が同時に基本姿勢に着く。
+関節の可動範囲は箱型なので、両端が範囲内なら途中も範囲内に収まる。
+肘角も両端の間を単調に動くので、両端が同じ向きなら特異点を通らない
+(起動姿勢と基本姿勢で肘の向きが逆のときは、復帰を受け付けない)。
+
+その後は通常と同じく、アドミッタンス・IK・関節速度の上限を通る。復帰中も外力を受ければ逃げる。
+
 ---
 
 ## 5. アドミッタンス制御

@@ -142,7 +142,7 @@ def test_joy_mapping(ctx):
         node.compute(joy)
         joy.buttons[11] = 1
         joy.axes[0] = 1.0
-        vx, vy, wz, wt, _ = node.compute(joy)
+        vx, vy, wz, wt, _, _ = node.compute(joy)
         assert vx == pytest.approx(0.02) and vy == 0.0
         assert wz == pytest.approx(0.5) and wt == 0.0
         joy.axes[4] = -1.0            # 符号が逆のドライバでも有効
@@ -165,7 +165,7 @@ def test_joy_inputs_held_at_enable_are_ignored_until_neutral(ctx):
         joy.axes[1] = 0.0             # スティックだけ中立に戻す
         node.compute(joy)
         joy.axes[1] = 0.6             # 倒し直すと効く
-        vx, vy, wz, wt, _ = node.compute(joy)
+        vx, vy, wz, wt, _, _ = node.compute(joy)
         assert wt != 0.0 and vy == 0.0                         # 十字キー左はまだ無視
         joy.buttons[13] = 0
         node.compute(joy)
@@ -239,5 +239,54 @@ def test_command_against_force_accumulates_when_disabled(ctx, urdf_path):
             node._on_twist(_twist(vx=0.02))
             node._loop()
         assert node._x_ref[0] - x0[0] > 0.005
+    finally:
+        node.destroy_node()
+
+
+def test_joy_home_button_needs_deadman_and_overrides(ctx):
+    node = JoyTeleopNode(context=ctx)
+    try:
+        joy = Joy(axes=[0.0] * 6, buttons=[0] * 15)
+        joy.buttons[4] = 1            # SELECT だけ: デッドマンなしでは出ない
+        assert node.compute(joy)[5] is False
+        joy.buttons[4] = 0
+        joy.axes[4] = 1.0             # L2
+        node.compute(joy)
+        joy.buttons[4] = 1
+        joy.buttons[11] = 1           # 十字キーと同時: 復帰が優先、速度は 0
+        out = node.compute(joy)
+        assert out[5] is True and out[:4] == (0.0, 0.0, 0.0, 0.0)
+    finally:
+        node.destroy_node()
+
+
+def _home(node, on=True):
+    from std_msgs.msg import Bool
+    node._on_home(Bool(data=on))
+
+
+def test_controller_returns_home_slowly(ctx, urdf_path):
+    node = _controller(ctx, urdf_path, home_speed_deg_s=10.0,
+                       home_joint_positions_deg=[60.0, 60.0, 0.0, 0.0])
+    try:
+        _init(node, [20, 10, 30, 10])
+        home = np.radians([60, 60, 0, 0])
+        prev = node._q.copy()
+        for _ in range(50):           # 1 s: 最大 10 deg しか動かない
+            _home(node)
+            node._on_twist(_twist(vx=0.05))   # 速度指令は無視される
+            node._loop()
+            assert np.max(np.abs(node._q - prev)) <= math.radians(10.0) * node._dt + 1e-9
+            assert node._kin.within_limits(node._q)
+            prev = node._q.copy()
+        assert np.degrees(np.max(np.abs(node._q - np.radians([20, 10, 30, 10])))) == pytest.approx(10.0, abs=0.2)
+        for _ in range(400):          # 残り (最大 50 deg -> 5 s) を待つ
+            _home(node)
+            node._loop()
+        assert np.allclose(node._q, home, atol=1e-6)
+        _home(node, False)            # 離すと通常の操作に戻る
+        node._on_twist(_twist(vx=0.01))
+        node._loop()
+        assert not np.allclose(node._q, home, atol=1e-6)
     finally:
         node.destroy_node()

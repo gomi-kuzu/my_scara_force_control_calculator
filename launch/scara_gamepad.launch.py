@@ -47,7 +47,7 @@ def generate_launch_description():
         DeclareLaunchArgument('stretch', default_value='40'),
         DeclareLaunchArgument('stretch_per_joint', default_value='[-2]'),
         DeclareLaunchArgument('hold_deadband_pulse', default_value='0'),
-        DeclareLaunchArgument('init_joint_positions', default_value='60,60,0,0',
+        DeclareLaunchArgument('init_joint_positions', default_value='73,71.5,-1.5,0',
                               description='mock 時の初期角 [deg]'),
         DeclareLaunchArgument('controller_params', default_value=cfg('controller.yaml')),
         DeclareLaunchArgument('gamepad_params', default_value=cfg('gamepad.yaml')),

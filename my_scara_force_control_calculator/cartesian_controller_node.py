@@ -4,6 +4,7 @@
                                       angular.y = J4 チルト [rad/s]
     /scara/tool_force (WrenchStamped) 手先にかかる外力 [N] (frame_id: tool0 または base_link)
     /scara/joint_states (JointState)  ドライバからの現在角 (起動時の初期化にだけ使う)
+    /scara/home_request (Bool)        True の間、基本姿勢へ関節空間でゆっくり戻る (速度指令より優先)
           │
           ▼  周期ごとに
     ① 目標姿勢 x_ref = [x, y, yaw] を速度指令で積分 (J4 は角度で積分)
@@ -28,6 +29,7 @@ from geometry_msgs.msg import PoseStamped, TwistStamped, Vector3Stamped, WrenchS
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
+from std_msgs.msg import Bool
 
 from .admittance import Admittance
 from .kinematics import ScaraKinematics, wrap
@@ -52,6 +54,7 @@ class CartesianControllerNode(Node):
         p('command_topic', '/scara/joint_commands')
         p('twist_topic', '/scara/cmd_twist')
         p('force_topic', '/scara/tool_force')
+        p('home_topic', '/scara/home_request')
         p('base_frame', 'base_link')
         p('rate', 50.0)
         p('twist_timeout', 0.3)
@@ -62,6 +65,9 @@ class CartesianControllerNode(Node):
         p('max_joint_velocity_deg_s', 30.0)  # 指令の関節速度上限 (ドライバと揃える)
         p('joint_limit_margin_deg', 1.0)
         p('min_elbow_deg', 5.0)              # 肘角がこれ未満 (伸びきり付近) には入らない
+        # 基本姿勢への復帰 (home_request が True の間)
+        p('home_joint_positions_deg', [73.0, 71.5, -1.5, 0.0])
+        p('home_speed_deg_s', 10.0)         # 最も大きく動く関節の速度 (全関節が同時に着く)
         # アドミッタンス
         p('admittance_enabled', True)
         p('mass', 1.0)                       # [kg]
@@ -89,6 +95,12 @@ class CartesianControllerNode(Node):
         self._qd_max = math.radians(float(g('max_joint_velocity_deg_s')))
         self._margin = math.radians(float(g('joint_limit_margin_deg')))
         self._min_elbow = math.radians(float(g('min_elbow_deg')))
+        self._home_q = np.radians(np.asarray(g('home_joint_positions_deg'), dtype=float))
+        if self._home_q.shape != (4,):
+            raise RuntimeError('home_joint_positions_deg は 4 要素 [J1, J2, J3, J4] にしてください')
+        if not self._kin.within_limits(self._home_q, self._margin):
+            raise RuntimeError(f'基本姿勢が可動範囲 (マージン込み) の外です: {g("home_joint_positions_deg")}')
+        self._home_speed = math.radians(float(g('home_speed_deg_s')))
         self._adm_enabled = bool(g('admittance_enabled'))
         self._deadband = float(g('force_deadband'))
         self._yield_cmd = bool(g('yield_command_to_force'))
@@ -105,6 +117,10 @@ class CartesianControllerNode(Node):
         self._force_world = np.zeros(3)
         self._force_time = None
         self._blocked_log_time = 0.0
+        self._home_req = False
+        self._home_ok = False
+        self._home_time = None
+        self._home_state = None   # None / 'moving' / 'reached' / 'refused' (ログ用)
 
         qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
                          history=HistoryPolicy.KEEP_LAST, depth=1)
@@ -116,6 +132,7 @@ class CartesianControllerNode(Node):
         self.create_subscription(JointState, g('state_topic'), self._on_state, qos)
         self.create_subscription(TwistStamped, g('twist_topic'), self._on_twist, 10)
         self.create_subscription(WrenchStamped, g('force_topic'), self._on_force, 10)
+        self.create_subscription(Bool, g('home_topic'), self._on_home, 10)
         self.create_timer(self._dt, self._loop)
 
         self.get_logger().info(
@@ -147,11 +164,40 @@ class CartesianControllerNode(Node):
             f'yaw={math.degrees(self._x_ref[2]):.1f} deg, 肘 {math.degrees(el):+.1f} deg')
         if abs(el) < self._min_elbow:
             self.get_logger().warn('起動姿勢が特異点 (伸びきり) に近いため、伸ばす方向には動きません')
+        self._home_ok = (self._kin.elbow(self._home_q) >= 0.0) == (self._elbow_sign > 0.0)
+        if not self._home_ok:
+            self.get_logger().warn('起動姿勢と基本姿勢で肘の向きが逆なので、基本姿勢への復帰は使えません')
 
     def _on_twist(self, msg: TwistStamped):
         t = msg.twist
         self._twist = np.array([t.linear.x, t.linear.y, t.angular.z, t.angular.y], dtype=float)
         self._twist_time = self._now()
+
+    def _on_home(self, msg: Bool):
+        self._home_req = bool(msg.data)
+        self._home_time = self._now()
+
+    def _home_step(self, dt: float):
+        """基本姿勢へ 1 周期分近づけた (x_ref, q4). 戻れない場合は None.
+
+        アドミッタンスのずれ e を除いた参照 (x_ref, q4) を関節空間で直線補間する。
+        関節の可動範囲は箱なので、両端が範囲内なら途中も範囲内に収まる。
+        """
+        q3 = self._kin.ik(self._x_ref, self._elbow_sign, self._q[:3])
+        q_ref = np.append(q3 if q3 is not None else self._q[:3], self._q[3])
+        dq = self._home_q - q_ref
+        peak = float(np.max(np.abs(dq)))
+        if peak < math.radians(0.05):
+            self._log_home('reached', '基本姿勢に到達しました')
+            return self._kin.fk(self._home_q), float(self._home_q[3])
+        self._log_home('moving', f'基本姿勢へ戻ります ({math.degrees(self._home_speed):.0f} deg/s)')
+        q_new = q_ref + dq * min(1.0, self._home_speed * dt / peak)
+        return self._kin.fk(q_new), float(q_new[3])
+
+    def _log_home(self, state, text):
+        if self._home_state != state:
+            self._home_state = state
+            self.get_logger().info(text)
 
     def _on_force(self, msg: WrenchStamped):
         f = np.array([msg.wrench.force.x, msg.wrench.force.y, msg.wrench.force.z], dtype=float)
@@ -203,6 +249,17 @@ class CartesianControllerNode(Node):
         v[2] = float(np.clip(v[2], -self._max_yaw, self._max_yaw))
         v[3] = float(np.clip(v[3], -self._max_tilt, self._max_tilt))
 
+        # 基本姿勢への復帰 (速度指令より優先)
+        homing = (self._home_req and self._home_time is not None
+                  and now - self._home_time < self._twist_timeout)
+        if homing and not self._home_ok:
+            self._log_home('refused', '肘の向きが基本姿勢と逆なので、基本姿勢へは戻れません')
+            homing = False
+        if homing:
+            v[:] = 0.0
+        elif self._home_state in ('moving', 'reached'):
+            self._home_state = None
+
         # ② アドミッタンス
         f = np.zeros(2)
         if (self._adm_enabled and self._force_time is not None
@@ -223,10 +280,14 @@ class CartesianControllerNode(Node):
             if against < 0.0:
                 v[:2] -= against * u
 
-        x_ref_new = self._x_ref + np.array([v[0] * dt, v[1] * dt, v[2] * dt])
-        x_ref_new[2] = wrap(x_ref_new[2])
-        q4_new = float(np.clip(self._q[3] + v[3] * dt,
-                               self._kin.lower[3] + self._margin, self._kin.upper[3] - self._margin))
+        if homing:
+            x_ref_new, q4_new = self._home_step(dt)
+        else:
+            x_ref_new = self._x_ref + np.array([v[0] * dt, v[1] * dt, v[2] * dt])
+            x_ref_new[2] = wrap(x_ref_new[2])
+            q4_new = float(np.clip(self._q[3] + v[3] * dt,
+                                   self._kin.lower[3] + self._margin,
+                                   self._kin.upper[3] - self._margin))
 
         def cmd_pose(xr, e):
             return np.array([xr[0] + e[0], xr[1] + e[1], xr[2]])

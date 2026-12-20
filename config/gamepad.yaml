@@ -13,6 +13,7 @@ scara_joy_teleop:
     button_down: 12         # 十字キー 下 -> -X
     button_left: 13         # 十字キー 左 -> +Y
     button_right: 14        # 十字キー 右 -> -Y
+    button_home: 4          # SELECT/SHARE: L2 と同時に押し続けると基本姿勢へゆっくり戻る
     axis_pan: 0             # 左スティック 左右 -> パン (手先 yaw)
     axis_tilt: 1            # 左スティック 上下 -> チルト (J4)
     pan_sign: 1.0           # 逆に動いたら -1.0

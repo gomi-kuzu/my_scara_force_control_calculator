@@ -7,9 +7,10 @@ joy_node と違い、コントローラの機種によらず同じ番号にな�
     十字キー 左/右            : +Y / -Y
     左スティック 左右          : パン (手先 yaw)
     左スティック 上下          : チルト (J4)
+    SELECT/SHARE (L2 と同時に押し続ける) : 基本姿勢へゆっくり戻る
     L1 (任意)                 : 疑似的な外力 (センサの代わりにアドミッタンスを試す)
 
-安全策: デッドマンを押した瞬間にすでに入っている操作入力 (十字キー・スティック) は、
+安全策: デッドマンを押した瞬間にすでに入っている操作入力 (十字キー・スティック・復帰ボタン) は、
 一度中立に戻るまで無視する。押した瞬間に勝手に動き出すのを防ぐ。無視した入力はログに出す。
 
 L2 などのトリガーは game_controller_node では軸として届くので、デッドマンと疑似外力は
@@ -26,6 +27,7 @@ import rclpy
 from geometry_msgs.msg import TwistStamped, WrenchStamped
 from rclpy.node import Node
 from sensor_msgs.msg import Joy
+from std_msgs.msg import Bool
 
 
 class JoyTeleopNode(Node):
@@ -34,6 +36,7 @@ class JoyTeleopNode(Node):
         p = self.declare_parameter
         p('joy_topic', '/joy')
         p('twist_topic', '/scara/cmd_twist')
+        p('home_topic', '/scara/home_request')
         p('rate', 30.0)
         p('joy_timeout', 0.5)
         p('require_deadman', True)
@@ -44,6 +47,7 @@ class JoyTeleopNode(Node):
         p('button_down', 12)
         p('button_left', 13)
         p('button_right', 14)
+        p('button_home', 4)           # SELECT/SHARE: 押している間 基本姿勢へ戻る (-1 で無効)
         p('axis_pan', 0)              # 左スティック 左右
         p('axis_tilt', 1)             # 左スティック 上下
         p('pan_sign', 1.0)            # 逆に動くなら -1
@@ -68,7 +72,7 @@ class JoyTeleopNode(Node):
         self._cfg = {n: g(n) for n in (
             'require_deadman', 'button_deadman', 'axis_deadman', 'trigger_threshold',
             'button_fake_force', 'button_up', 'button_down', 'button_left',
-            'button_right', 'axis_pan', 'axis_tilt', 'pan_sign', 'tilt_sign', 'stick_deadzone',
+            'button_right', 'button_home', 'axis_pan', 'axis_tilt', 'pan_sign', 'tilt_sign', 'stick_deadzone',
             'linear_speed', 'pan_speed', 'tilt_speed', 'base_frame', 'fake_force_enabled',
             'axis_fake_force', 'trigger_released', 'trigger_pressed', 'fake_force_max',
             'fake_force_direction', 'fake_force_frame', 'joy_timeout')}
@@ -77,6 +81,7 @@ class JoyTeleopNode(Node):
         self._was_enabled = False
         self._latched = set()      # 中立に戻るまで無視する入力
         self._twist_pub = self.create_publisher(TwistStamped, g('twist_topic'), 10)
+        self._home_pub = self.create_publisher(Bool, g('home_topic'), 10)
         self._force_pub = (self.create_publisher(WrenchStamped, g('force_topic'), 10)
                            if self._cfg['fake_force_enabled'] else None)
         self.create_subscription(Joy, g('joy_topic'), self._on_joy, 10)
@@ -90,7 +95,8 @@ class JoyTeleopNode(Node):
                 f'最大 {c["fake_force_max"]} N' if c['fake_force_enabled'] else '無効')
         self.get_logger().info(
             f'デッドマン: {deadman}, 十字キー {c["linear_speed"] * 1000:.0f} mm/s, '
-            f'パン/チルト {c["pan_speed"]}/{c["tilt_speed"]} rad/s, 疑似外力: {fake}')
+            f'パン/チルト {c["pan_speed"]}/{c["tilt_speed"]} rad/s, '
+            f'基本姿勢へ復帰: {which(c["button_home"], -1)}, 疑似外力: {fake}')
 
     def _now(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
@@ -129,7 +135,7 @@ class JoyTeleopNode(Node):
                 or self._trigger(msg, c['axis_deadman']) >= c['trigger_threshold'])
 
     def _inputs(self, msg: Joy) -> dict:
-        """操作入力の生の値 (ラッチ前). キー: up/down/left/right/pan/tilt."""
+        """操作入力の生の値 (ラッチ前). キー: up/down/left/right/pan/tilt/home."""
         c = self._cfg
         b = lambda i: float(self._button(msg, i))  # noqa: E731
         return {
@@ -137,10 +143,11 @@ class JoyTeleopNode(Node):
             'left': b(c['button_left']), 'right': b(c['button_right']),
             'pan': self._stick(self._axis(msg, c['axis_pan'])),
             'tilt': self._stick(self._axis(msg, c['axis_tilt'])),
+            'home': b(c['button_home']),
         }
 
     def compute(self, msg: Joy):
-        """Joy -> (vx, vy, yaw rate, tilt rate, fake force [N])."""
+        """Joy -> (vx, vy, yaw rate, tilt rate, fake force [N], home)."""
         c = self._cfg
         enabled = self._deadman(msg)
         inp = self._inputs(msg)
@@ -157,7 +164,8 @@ class JoyTeleopNode(Node):
         for k in self._latched:
             inp[k] = 0.0
         vx = vy = wz = wt = 0.0
-        if enabled:
+        home = enabled and inp['home'] != 0.0
+        if enabled and not home:   # 復帰中は他の操作を出さない
             vx = c['linear_speed'] * (inp['up'] - inp['down'])
             vy = c['linear_speed'] * (inp['left'] - inp['right'])
             wz = c['pan_speed'] * c['pan_sign'] * inp['pan']
@@ -167,13 +175,14 @@ class JoyTeleopNode(Node):
             pressed = self._button(msg, c['button_fake_force'])
             ratio = 1.0 if pressed else self._trigger(msg, c['axis_fake_force'])
             force = c['fake_force_max'] * ratio
-        return vx, vy, wz, wt, force
+        return vx, vy, wz, wt, force, home
 
     def _loop(self):
         stamp = self.get_clock().now().to_msg()
         vx = vy = wz = wt = force = 0.0
+        home = False
         if self._joy is not None and self._now() - self._joy_time < self._cfg['joy_timeout']:
-            vx, vy, wz, wt, force = self.compute(self._joy)
+            vx, vy, wz, wt, force, home = self.compute(self._joy)
         else:
             self._was_enabled = False   # 途絶したら次の入力でもう一度中立を確認する
         tw = TwistStamped()
@@ -182,6 +191,7 @@ class JoyTeleopNode(Node):
         tw.twist.linear.x, tw.twist.linear.y = vx, vy
         tw.twist.angular.z, tw.twist.angular.y = wz, wt
         self._twist_pub.publish(tw)
+        self._home_pub.publish(Bool(data=bool(home)))
         if self._force_pub is not None:
             d = self._cfg['fake_force_direction']
             w = WrenchStamped()
