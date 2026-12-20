@@ -17,7 +17,7 @@ scara_joy_teleop:
     axis_pan: 0             # 左スティック 左右 -> パン (手先 yaw)
     axis_tilt: 1            # 左スティック 上下 -> チルト (J4)
     pan_sign: 1.0           # 逆に動いたら -1.0
-    tilt_sign: -1.0
+    tilt_sign: 1.0
     stick_deadzone: 0.15
     linear_speed: 0.1      # [m/s]
     pan_speed: 0.8          # [rad/s]
@@ -35,3 +35,6 @@ scara_joy_teleop:
     button_record_toggle: 1   # ○ (SDL B): 記録の開始 / 停止
     button_mark_success: 3    # △ (SDL Y): 直前のエピソードを成功
     button_mark_failure: 0    # × (SDL A): 直前のエピソードを失敗
+    # FSR のゼロ点を取り直す (何も触れていないときに押す。-1 で無効)
+    fsr_node: /fsr_force_sensor
+    button_fsr_zero: 2        # □ (SDL X)

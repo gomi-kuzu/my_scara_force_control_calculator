@@ -332,7 +332,7 @@ $\omega_n \approx 14.1$ rad/s, $\zeta \approx 0.99$ (ほぼ臨界減衰)。5 N �
 $$
 \boldsymbol{v}_{xy} \leftarrow
 \begin{cases}
-\boldsymbol{v}_{xy} - (\boldsymbol{v}_{xy}\cdot\boldsymbol{u})\,\boldsymbol{u} & (\boldsymbol{v}_{xy}\cdot\boldsymbol{u} < 0)\\
+\boldsymbol{v}_{xy} - (\boldsymbol{v}_{xy}\cdot\boldsymbol{u})\,\boldsymbol{u} & (\boldsymbol{v}_{xy}\cdot\boldsymbol{u} < 0 \ \text{かつ}\ |\boldsymbol{F}_\text{meas}| > F_\text{yield})\\
 \boldsymbol{v}_{xy} & (\text{それ以外})
 \end{cases}
 $$
@@ -344,7 +344,13 @@ $$
 力を抜くと $\boldsymbol{e} \to 0$ で溜まった前進分へ一気に戻る。
 手で押さえている (環境が硬い) 場合はさらに悪く、$\boldsymbol{e}$ が上限 $e_\text{max}$ に張り付いた後は指令が押さえている手に向かって進む。
 この処理で、押している間は「操作より力が勝つ」、力を抜くと押される前の軌道へ $K$ のばねで戻る、という動きになる。
-手で押さえた相手に対しては、不感帯 $\delta$ 程度の力で止まる。
+手で押さえた相手に対しては、$F_\text{yield}$ 程度の力で止まる (押し付け力の上限になる)。
+
+$|\boldsymbol{F}_\text{meas}|$ は不感帯を引く前の力の大きさ、$F_\text{yield}$ は `yield_force_threshold` (既定 1.0 N)。
+しきい値を不感帯 $\delta$ とは別に設けるのは、FSR のゼロ点ずれ対策。
+打撃のあと FSR の読みが何も触れていないのに $\delta$ をわずかに超えたままになることがあり、
+しきい値がないと、その間ずっと力に逆らう向き (前向き) の操作が捨てられて効かなくなる。
+$F_\text{yield}$ 以下の力でも、アドミッタンス自体は効く ($\boldsymbol{e}$ は $F/K$ だけずれる)。
 
 `yield_command_to_force: false` で無効にできる (操作と外力を単純に足し合わせる)。
 

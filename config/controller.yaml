@@ -25,4 +25,5 @@ scara_cartesian_controller:
     max_offset_speed: 0.1           # [m/s]
     force_deadband: 0.3             # [N]
     yield_command_to_force: true    # 外力を受けている間、力に逆らう向きの操作指令を捨てる (docs/algorithm.md 5.4)
+    yield_force_threshold: 1.0      # [N] 測った力がこれを超えたときだけ捨てる。押し付け力の上限の目安にもなる
     max_force: 30.0                 # [N]

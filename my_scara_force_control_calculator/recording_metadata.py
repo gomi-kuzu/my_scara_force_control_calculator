@@ -224,10 +224,69 @@ def hash_bag_dir(bag_dir: Path) -> Dict[str, str]:
     return {p.relative_to(bag_dir).as_posix(): hash_file(p) for p in files}
 
 
-def bag_topic_summary(bag_dir: Path, duration_sec: float) -> Dict[str, Any]:
-    """rosbag2 の metadata.yaml から、トピックごとの型・件数・平均レートをまとめる."""
+def _header_msg_class(type_name: str):
+    """header (std_msgs/Header) を先頭に持つメッセージ型ならそのクラス、違えば None."""
+    try:
+        from rosidl_runtime_py.utilities import get_message
+        cls = get_message(type_name)
+        fields = cls.get_fields_and_field_types()
+        return cls if fields.get('header') == 'std_msgs/Header' else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def bag_topic_summary(bag_dir: Path, duration_sec: float = 0.0,
+                      storage_id: str = 'mcap') -> Dict[str, Any]:
+    """トピックごとの型・件数・レート・記録開始からの遅れ・最大の途切れ.
+
+    rosbag2_py で受信時刻 (bag に書かれた時刻) を読む。
+    max_gap_ms は受信時刻の最大間隔。rosbag2 側の受信が詰まっただけでも大きくなる。
+    header を持つ型は header.stamp (送信側が付けた時刻) の最大間隔 max_stamp_gap_ms も出す。
+    こちらが小さければ、メッセージは欠けておらず、遅れてまとめて届いただけ。
+    rate_hz はそのトピック自身の最初〜最後の区間で割る (記録開始直後の欠けでレートが低く出ないように)。
+    rosbag2_py が使えないときは metadata.yaml の件数だけ (rate は bag 全体の長さで割る)。
+    """
+    bag_dir = Path(bag_dir)
+    try:
+        import rosbag2_py
+        from rclpy.serialization import deserialize_message
+        r = rosbag2_py.SequentialReader()
+        r.open(rosbag2_py.StorageOptions(uri=str(bag_dir), storage_id=storage_id),
+               rosbag2_py.ConverterOptions('', ''))
+        types = {t.name: t.type for t in r.get_all_topics_and_types()}
+        start = r.get_metadata().starting_time.nanoseconds * 1e-9
+        times: Dict[str, List[float]] = {t: [] for t in types}
+        stamps: Dict[str, List[float]] = {t: [] for t in types}
+        msg_cls = {t: _header_msg_class(ty) for t, ty in types.items()}
+        while r.has_next():
+            topic, data, t = r.read_next()
+            times[topic].append(t * 1e-9)
+            cls = msg_cls.get(topic)
+            if cls is not None:
+                try:
+                    st = deserialize_message(data, cls).header.stamp
+                    stamps[topic].append(st.sec + st.nanosec * 1e-9)
+                except Exception:  # noqa: BLE001
+                    msg_cls[topic] = None
+        out = {}
+        for name, ts in times.items():
+            n = len(ts)
+            gaps = [b - a for a, b in zip(ts, ts[1:])]
+            out[name] = {
+                'type': types[name], 'count': n,
+                'rate_hz': round((n - 1) / (ts[-1] - ts[0]), 2) if n > 1 and ts[-1] > ts[0] else None,
+                'first_offset_sec': round(ts[0] - start, 3) if n else None,
+                'max_gap_ms': round(max(gaps) * 1000, 1) if gaps else None,
+            }
+            st = stamps[name]
+            if msg_cls.get(name) is not None and len(st) == n and n > 1 and st[0] > 0:
+                sg = [b - a for a, b in zip(st, st[1:])]
+                out[name]['max_stamp_gap_ms'] = round(max(sg) * 1000, 1)
+        return out
+    except Exception:  # noqa: BLE001
+        pass
     import yaml
-    meta_path = Path(bag_dir) / 'metadata.yaml'
+    meta_path = bag_dir / 'metadata.yaml'
     if not meta_path.exists():
         return {}
     info = (yaml.safe_load(meta_path.read_text()) or {}).get('rosbag2_bagfile_information', {})

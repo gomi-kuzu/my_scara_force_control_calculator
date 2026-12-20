@@ -88,6 +88,7 @@ ros2 launch my_scara_force_control_calculator scara_bag_record.launch.py \
 |---|---|---|
 | 基本姿勢に戻る | L2 + SELECT (左手) | |
 | 記録開始 | ○ | `/scara_bag_recorder/toggle_episode` |
+| ログに「● 記録中」が出るまで待つ (1〜2 秒) | | |
 | デモ (L2 + 十字キー・スティック) | | |
 | 記録停止 | ○ | `/scara_bag_recorder/toggle_episode` |
 | 成功 / 失敗を付ける | △ / × | `mark_last_success` / `mark_last_failure` |
@@ -98,6 +99,7 @@ ros2 service call /scara_bag_recorder/toggle_episode std_srvs/srv/Trigger
 ros2 service call /scara_bag_recorder/mark_last_success std_srvs/srv/Trigger
 ```
 
+- **「● 記録中」が出てから操作を始める。** ○ を押してから rosbag2 が全トピックを購読し終えるまで 1〜2 秒かかり、その間の操作は記録されない。ゲームパッド側のログにも出る。
 - **毎回、基本姿勢から始めて基本姿勢で終える**と、エピソードの始まりと終わりが揃う。
 - 成否は停止後に付ける。付けないと `outcome: unlabeled` のまま残る。付け直しもできる (直前のエピソードのみ)。
 - タスクを変えるときは、記録していない間に `ros2 param set /scara_bag_recorder single_task "..."`。次のエピソードから反映される。
@@ -108,7 +110,19 @@ ros2 service call /scara_bag_recorder/mark_last_success std_srvs/srv/Trigger
 次の場合は `warnings` に残し、ログにも警告を出す。
 
 - 1 件も記録されなかったトピック (配信元のノードが起動していない、など)
-- 関節角・関節指令が 40 Hz 未満、カメラが 25 Hz 未満
+- 関節角・関節指令が 40 Hz 未満、カメラが 25 Hz 未満 (各トピックの最初〜最後の区間で計算)
+- 関節角・関節指令・カメラの最初のメッセージが、記録開始から 1 秒以上遅れた
+- 関節角・関節指令・カメラが、送信時刻 (`header.stamp`) で見て 150 ms 以上途切れた (本当の欠損)
+
+送信時刻の間隔は正常なのに、受信時刻 (bag に書かれた時刻) だけ 150 ms 以上空いた場合は、警告ではなく `notes` に残す。
+rosbag2 側の受信が一時的に詰まり、メッセージが遅れてまとめて届いただけで、欠けてはいない。
+記録開始直後の 1〜2 秒に、全トピックで同時に起きやすい。
+
+`topic_summary` には、トピックごとに件数 (`count`)、レート (`rate_hz`)、記録開始からの遅れ (`first_offset_sec`)、受信時刻の最大間隔 (`max_gap_ms`) が入る。
+header を持つトピックには、送信時刻の最大間隔 (`max_stamp_gap_ms`) も入る。
+
+**後段の変換では、時刻合わせに受信時刻ではなく `header.stamp` を使う。** 受信の詰まりがあっても、送信側の時刻は正しい。
+`ready_after_sec` は、○ を押してから全トピックの購読が終わるまでの秒数。
 
 記録開始時にも、配信されていないトピックと、型が複数あるトピック (rosbag2 が黙って記録しない) を警告し、`episode.yaml` に残す。
 

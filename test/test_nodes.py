@@ -290,3 +290,18 @@ def test_controller_returns_home_slowly(ctx, urdf_path):
         assert not np.allclose(node._q, home, atol=1e-6)
     finally:
         node.destroy_node()
+
+
+def test_small_force_offset_does_not_block_command(ctx, urdf_path):
+    """FSR のゼロ点ずれ (不感帯をわずかに超える 0.35 N) では、前向きの操作を捨てない."""
+    node = _controller(ctx, urdf_path)
+    try:
+        _init(node, [60, 60, 0, 0])
+        x0 = node._x_ref.copy()
+        for _ in range(50):
+            _push(node, -0.35, 0.0)
+            node._on_twist(_twist(vx=0.02))
+            node._loop()
+        assert node._x_ref[0] - x0[0] > 0.015
+    finally:
+        node.destroy_node()

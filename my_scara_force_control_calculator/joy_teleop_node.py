@@ -75,6 +75,8 @@ class JoyTeleopNode(Node):
         p('button_record_toggle', 1)   # ○ (SDL B)
         p('button_mark_success', 3)    # △ (SDL Y)
         p('button_mark_failure', 0)    # × (SDL A)
+        p('fsr_node', '/fsr_force_sensor')
+        p('button_fsr_zero', 2)        # □ (SDL X): FSR のゼロ点を取り直す
 
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self._cfg = {n: g(n) for n in (
@@ -98,7 +100,16 @@ class JoyTeleopNode(Node):
             idx = int(g(param))
             if idx >= 0:
                 self._rec_buttons[idx] = self.create_client(Trigger, f'{rec}/{srv}')
+        idx = int(g('button_fsr_zero'))
+        if idx >= 0:
+            self._rec_buttons[idx] = self.create_client(Trigger, f"{g('fsr_node').rstrip('/')}/zero")
         self._rec_prev = {i: False for i in self._rec_buttons}
+        self._recording = None
+        if self._rec_buttons:
+            from rclpy.qos import DurabilityPolicy, QoSProfile
+            self.create_subscription(
+                Bool, f'{rec}/recording', self._on_recording,
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self._force_pub = (self.create_publisher(WrenchStamped, g('force_topic'), 10)
                            if self._cfg['fake_force_enabled'] else None)
         self.create_subscription(Joy, g('joy_topic'), self._on_joy, 10)
@@ -200,11 +211,16 @@ class JoyTeleopNode(Node):
             pressed = self._button(msg, i)
             if pressed and not self._rec_prev[i]:
                 if not cli.service_is_ready():
-                    self.get_logger().warn(f'{cli.srv_name} がありません (scara_bag_recorder を起動していない?)')
+                    self.get_logger().warn(f'{cli.srv_name} がありません (ノードを起動していない?)')
                 else:
                     fut = cli.call_async(Trigger.Request())
                     fut.add_done_callback(self._on_record_reply)
             self._rec_prev[i] = pressed
+
+    def _on_recording(self, msg: Bool):
+        if self._recording is not None and msg.data != self._recording:
+            self.get_logger().info('[記録] ● 記録中。操作を始めてください' if msg.data else '[記録] ■ 停止')
+        self._recording = msg.data
 
     def _on_record_reply(self, fut):
         try:
@@ -212,7 +228,11 @@ class JoyTeleopNode(Node):
         except Exception as e:  # noqa: BLE001
             self.get_logger().error(f'レコーダーの呼び出しに失敗: {e}')
             return
-        (self.get_logger().info if r.success else self.get_logger().warn)(f'[記録] {r.message}')
+        # rclpy は同じ呼び出し箇所で重大度を変えると ValueError になるので分ける
+        if r.success:
+            self.get_logger().info(f'[記録] {r.message}')
+        else:
+            self.get_logger().warning(f'[記録] {r.message}')
 
     def _loop(self):
         stamp = self.get_clock().now().to_msg()

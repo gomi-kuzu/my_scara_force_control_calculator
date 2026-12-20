@@ -79,6 +79,7 @@ class CartesianControllerNode(Node):
         p('max_offset_speed', 0.1)           # [m/s]
         p('force_deadband', 0.3)             # [N] これ以下の力は 0 とみなす
         p('yield_command_to_force', True)    # 外力を受けている間、力に逆らう向きの操作指令を捨てる
+        p('yield_force_threshold', 1.0)      # [N] 測った力がこれを超えたときだけ捨てる (FSR のゼロ点ずれ対策)
         p('max_force', 30.0)                 # [N] 入力の上限 (異常値対策)
 
         g = lambda n: self.get_parameter(n).value  # noqa: E731
@@ -106,6 +107,7 @@ class CartesianControllerNode(Node):
         self._adm_enabled = bool(g('admittance_enabled'))
         self._deadband = float(g('force_deadband'))
         self._yield_cmd = bool(g('yield_command_to_force'))
+        self._yield_th = float(g('yield_force_threshold'))
         self._max_force = float(g('max_force'))
         self._adm = Admittance(float(g('mass')), float(g('damping')), float(g('stiffness')),
                                max_offset=float(g('max_offset')),
@@ -266,10 +268,12 @@ class CartesianControllerNode(Node):
 
         # ② アドミッタンス
         f = np.zeros(2)
+        f_meas = 0.0              # 不感帯を引く前の大きさ [N]
         if (self._adm_enabled and self._force_time is not None
                 and now - self._force_time < self._force_timeout):
             f = self._force_world[:2].copy()
             fn = float(np.linalg.norm(f))
+            f_meas = fn
             f = f * (max(0.0, fn - self._deadband) / fn) if fn > 1e-9 else np.zeros(2)
         e_new, ve_new = self._adm.step(f, dt)
         if not self._adm_enabled:
@@ -277,8 +281,10 @@ class CartesianControllerNode(Node):
 
         # 力に逆らう向きの操作指令は、外力を受けている間は x_ref に積まない.
         # (積むと e が x_ref の前進を打ち消し続け、力を抜いた瞬間に溜まった分へ一気に戻る)
+        # ただし、はっきりした力 (yield_force_threshold 超) のときだけ。FSR のゼロ点が少しずれて
+        # 不感帯をわずかに超えたままになると、前向きの操作がずっと効かなくなるため。
         fn = float(np.linalg.norm(f))
-        if self._adm_enabled and self._yield_cmd and fn > 1e-9:
+        if self._adm_enabled and self._yield_cmd and fn > 1e-9 and f_meas > self._yield_th:
             u = f / fn
             against = float(v[:2] @ u)
             if against < 0.0:

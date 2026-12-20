@@ -32,3 +32,13 @@ def test_deadband_and_lowpass():
 def test_invalid_table():
     with pytest.raises(ValueError):
         ForceConverter([0, 0], [0, 1], 0.0, 0.0, 0)
+
+
+def test_rezero_follows_drift():
+    c = ForceConverter([0, 100], [0, 10], cutoff_hz=0.0, deadband=0.0, zero_samples=2)
+    for t, raw in enumerate([0, 0]):
+        assert c.update(raw, t) is None
+    assert c.update(58, 2) == pytest.approx(5.8)      # 何も触れていないのに 58 に上がった
+    c.rezero(2)
+    assert c.update(58, 3) is None and c.update(58, 4) is None
+    assert c.update(58, 5) == pytest.approx(0.0)

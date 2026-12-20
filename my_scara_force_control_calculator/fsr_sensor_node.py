@@ -18,6 +18,7 @@ import re
 import numpy as np
 import rclpy
 import serial
+from std_srvs.srv import Trigger
 from geometry_msgs.msg import WrenchStamped
 from rclpy.node import Node
 from std_msgs.msg import Int32
@@ -45,6 +46,13 @@ class ForceConverter:
         self.deadband = deadband
         self.zero_samples = zero_samples
         self.offset = 0.0
+        self._zero_buf = []
+        self.filtered = 0.0
+        self._last_t = None
+
+    def rezero(self, samples: int):
+        """ゼロ点を取り直す (次の samples 個の AD 値の中央値をゼロにする)."""
+        self.zero_samples = max(1, int(samples))
         self._zero_buf = []
         self.filtered = 0.0
         self._last_t = None
@@ -102,12 +110,23 @@ class FsrSensorNode(Node):
         self._ser = None
         self._buf = b''
         self._zero_logged = False
+        self._zero_n = max(1, int(g('zero_samples')))
+        self.create_service(Trigger, '~/zero', self._srv_zero)
         self.create_timer(1.0 / float(g('poll_rate')), self._poll)
         self.get_logger().info(
             f'{self._port} @ {self._baud} bps, 向き {self._dir.tolist()} ({self._frame}), '
             f'校正表 {len(self._conv.adc)} 点, ローパス {self._conv.cutoff_hz} Hz')
         if self._conv.zero_samples:
             self.get_logger().info('起動直後はセンサに触れないでください (ゼロ点を取得します)')
+
+    def _srv_zero(self, rq, rs):
+        """ゼロ点を取り直す. 何も触れていないときに呼ぶ (取得中は力を配信しない)."""
+        self._conv.rezero(self._zero_n)
+        self._zero_logged = False
+        rs.success = True
+        rs.message = f'FSR のゼロ点を取り直します ({self._zero_n} サンプル)。センサに触れないでください'
+        self.get_logger().info(rs.message)
+        return rs
 
     def _open(self):
         try:

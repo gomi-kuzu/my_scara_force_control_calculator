@@ -11,7 +11,7 @@ lekiwi_ros2_teleop の lekiwi_bag_recorder / docs/data_pipeline.md と同じ方�
     software.json           git (各パッケージ)・ライブラリの版
     git_<repo>.diff         dirty なときの git diff HEAD
     urdf/                   記録時の URDF (と sha256 は session.yaml)
-    params_session_start/   起動時の各ノードのパラメータ (ros2 param dump)
+    params_session_start/   起動時の各ノードのパラメータ (ros2 param dump と同じ形式)
     episode_000000/
         bag/                rosbag2 (metadata.yaml + *.mcap)
         episode.yaml        タスク・開始/終了・成否・トピックごとの件数/レート・sha256・警告
@@ -21,6 +21,7 @@ lekiwi_ros2_teleop の lekiwi_bag_recorder / docs/data_pipeline.md と同じ方�
     ~/start_episode  ~/stop_episode  ~/toggle_episode
     ~/mark_last_success  ~/mark_last_failure   (直前のエピソードの成否を episode.yaml に書く)
 状態: ~/recording (std_msgs/Bool, transient local)
+    True になるのは、rosbag2 が全トピックを購読し終えてから (それまでの操作は記録されない)
 """
 
 from __future__ import annotations
@@ -39,7 +40,9 @@ from typing import List, Optional
 
 import rclpy
 import yaml
+from rcl_interfaces.srv import GetParameters, ListParameters
 from rclpy.node import Node
+from rclpy.parameter import parameter_value_to_python
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import Bool
 from std_srvs.srv import Trigger
@@ -54,6 +57,9 @@ DEFAULT_PARAM_NODES = [
 ]
 DEFAULT_PACKAGES = ['my_scara_force_control_calculator', 'my_scara_robo_controller',
                     'three_d_mouse_leader']
+READY_TIMEOUT = 10.0     # [s] rosbag2 が全トピックを購読するまで待つ上限
+LATE_START_WARN = 1.0    # [s] 記録開始からこれ以上遅れて最初のメッセージが来たら警告
+GAP_WARN_MS = 150.0      # 主要トピックがこれ以上途切れたら警告
 # 停止後の確認: これより低い平均レートなら警告 [Hz]
 MIN_RATES = {
     '/scara/joint_states': 40.0,
@@ -123,7 +129,10 @@ class BagRecorderNode(Node):
         self._write_session(name, created_at, old)
         self._write_software([pk for pk in g('git_packages') if pk], bool(g('include_host_info')))
         self._snapshot_urdf(g('urdf_path'))
-        self._dump_params_async(self._session_dir / 'params_session_start')
+        self._pclients = {}
+        for node in self._param_nodes:      # 先に作っておくと、サービスの発見が間に合う
+            self._param_clients(node)
+        self._session_dump_timer = self.create_timer(2.0, self._session_dump_once)
 
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._rec_pub = self.create_publisher(Bool, '~/recording', qos)
@@ -138,6 +147,8 @@ class BagRecorderNode(Node):
         self._proc: Optional[subprocess.Popen] = None
         self._ep_dir: Optional[Path] = None
         self._ep_t0: Optional[float] = None
+        self._ready_after: Optional[float] = None
+        self._ready_timer = None
         self._index = self._next_index()
         self._last_dir: Optional[Path] = self._episode_dir(self._index - 1) if self._index else None
 
@@ -227,25 +238,65 @@ class BagRecorderNode(Node):
         _dump_yaml(self._session_dir / 'session.yaml', meta)
 
     def _dump_params_async(self, out_dir: Path):
-        """各ノードのパラメータを ros2 param dump で保存 (時間がかかるので別スレッド)."""
-        def work():
-            out_dir.mkdir(parents=True, exist_ok=True)
-            missing = []
-            for node in self._param_nodes:
-                try:
-                    r = subprocess.run(['ros2', 'param', 'dump', node], capture_output=True,
-                                       text=True, timeout=20)
-                except subprocess.TimeoutExpired:
-                    missing.append(f'{node} (timeout)')
-                    continue
-                if r.returncode != 0 or not r.stdout.strip():
-                    missing.append(node)
-                    continue
-                (out_dir / f'{node.strip("/").replace("/", "__")}.yaml').write_text(r.stdout)
+        """各ノードのパラメータを list/get_parameters サービスで取り、ros2 param dump と同じ形式で保存.
+
+        CLI (ros2 param dump) を毎回起動すると重く、記録中のトピックが途切れる原因になったので、
+        このノードの中から非同期に呼ぶ (サービスの応答はコールバックで受ける)。
+        """
+        out_dir.mkdir(parents=True, exist_ok=True)
+        missing = []
+
+        def write_missing():
             if missing:
                 (out_dir / 'MISSING.txt').write_text(
-                    '起動していなかった / 応答しなかったノード:\n' + '\n'.join(missing) + '\n')
-        threading.Thread(target=work, daemon=True).start()
+                    '起動していなかった / 応答しなかったノード:\n' + '\n'.join(sorted(missing)) + '\n')
+
+        for node in self._param_nodes:
+            lc, gc = self._param_clients(node)
+            if not (lc.service_is_ready() and gc.service_is_ready()):
+                missing.append(node)
+                continue
+
+            def on_list(fut, node=node, gc=gc):
+                try:
+                    names = list(fut.result().result.names)
+                except Exception:  # noqa: BLE001
+                    missing.append(f'{node} (list_parameters 失敗)')
+                    write_missing()
+                    return
+                gfut = gc.call_async(GetParameters.Request(names=names))
+                gfut.add_done_callback(lambda f, node=node, names=names: on_get(f, node, names))
+
+            def on_get(fut, node, names):
+                try:
+                    values = fut.result().values
+                except Exception:  # noqa: BLE001
+                    missing.append(f'{node} (get_parameters 失敗)')
+                    write_missing()
+                    return
+                tree: dict = {}
+                for name, v in zip(names, values):
+                    d = tree
+                    *parents, leaf = name.split('.')
+                    for k in parents:
+                        d = d.setdefault(k, {})
+                    d[leaf] = parameter_value_to_python(v)
+                _dump_yaml(out_dir / f'{node.strip("/").replace("/", "__")}.yaml',
+                           {node: {'ros__parameters': tree}})
+
+            lc.call_async(ListParameters.Request()).add_done_callback(on_list)
+        write_missing()
+
+    def _param_clients(self, node: str):
+        if node not in self._pclients:
+            n = node.rstrip('/')
+            self._pclients[node] = (self.create_client(ListParameters, f'{n}/list_parameters'),
+                                    self.create_client(GetParameters, f'{n}/get_parameters'))
+        return self._pclients[node]
+
+    def _session_dump_once(self):
+        self._session_dump_timer.cancel()
+        self._dump_params_async(self._session_dir / 'params_session_start')
 
     # ── エピソード ──────────────────────────────────────────────────────
     def _episode_dir(self, i: int) -> Path:
@@ -265,6 +316,41 @@ class BagRecorderNode(Node):
         missing = [t for t in self._topics if t not in graph]
         multi = {t: graph[t] for t in self._topics if len(graph.get(t, [])) > 1}
         return missing, multi
+
+    def _unsubscribed(self):
+        """配信中なのに、まだ rosbag2 が購読していないトピック."""
+        graph = dict(self.get_topic_names_and_types())
+        out = []
+        for t in self._topics:
+            if t not in graph:
+                continue
+            subs = self.get_subscriptions_info_by_topic(t)
+            if not any('rosbag2' in s.node_name for s in subs):
+                out.append(t)
+        return out
+
+    def _check_ready(self):
+        if self._proc is None or self._ready_after is not None:
+            self._cancel_ready_timer()
+            return
+        waited = time.time() - self._ep_t0
+        pending = self._unsubscribed()
+        if not pending:
+            self._ready_after = round(waited, 2)
+            self._rec_pub.publish(Bool(data=True))
+            self.get_logger().info(f'● 記録中 episode {self._index:06d} (購読完了まで {waited:.1f} s)。操作を始めてください')
+            self._cancel_ready_timer()
+        elif waited > READY_TIMEOUT:
+            self._ready_after = round(waited, 2)
+            self._rec_pub.publish(Bool(data=True))
+            self.get_logger().warn(f'{READY_TIMEOUT:.0f} s 待っても購読されないトピック: {pending}。記録は続けます')
+            self._cancel_ready_timer()
+
+    def _cancel_ready_timer(self):
+        if self._ready_timer is not None:
+            self._ready_timer.cancel()
+            self.destroy_timer(self._ready_timer)
+            self._ready_timer = None
 
     def start(self):
         with self._lock:
@@ -297,15 +383,17 @@ class BagRecorderNode(Node):
             except FileNotFoundError as e:
                 return False, f'ros2 bag record を起動できません: {e}'
             self._ep_dir, self._ep_t0 = ep, time.time()
+            self._ready_after = None
+            self._ready_timer = self.create_timer(0.1, self._check_ready)
             self._dump_params_async(ep / 'params')
-            self._rec_pub.publish(Bool(data=True))
             if missing:
                 self.get_logger().warn(f'配信されていないトピック (記録されません): {missing}')
             if multi:
                 self.get_logger().warn(f'型が複数あるトピック (rosbag2 が落とす): {multi}')
             if not task:
                 self.get_logger().warn('single_task が空のまま記録しています')
-            return True, f'● 記録開始 episode {self._index:06d}: {task!r}'
+            return True, (f'記録を準備中 episode {self._index:06d}: {task!r} '
+                          '(「● 記録中」が出てから操作を始める)')
 
     def stop(self):
         with self._lock:
@@ -327,25 +415,46 @@ class BagRecorderNode(Node):
                 self._proc.wait(timeout=5.0)
             ep = self._ep_dir
             meta = yaml.safe_load((ep / 'episode.yaml').read_text()) or {}
-            summary = bag_topic_summary(ep / 'bag', duration)
-            warnings = []
+            self._cancel_ready_timer()
+            summary = bag_topic_summary(ep / 'bag', duration, self._storage)
+            warnings, notes = [], []
             for t in self._topics:
                 s = summary.get(t)
                 if not s or s['count'] == 0:
                     warnings.append(f'{t}: 0 件')
-                elif t in MIN_RATES and s['rate_hz'] is not None and s['rate_hz'] < MIN_RATES[t]:
+                    continue
+                if t not in MIN_RATES:
+                    continue
+                if s.get('rate_hz') is not None and s['rate_hz'] < MIN_RATES[t]:
                     warnings.append(f'{t}: {s["rate_hz"]} Hz (< {MIN_RATES[t]} Hz)')
+                if (s.get('first_offset_sec') or 0) > LATE_START_WARN:
+                    warnings.append(f'{t}: 記録開始から {s["first_offset_sec"]} s 遅れて最初のメッセージ')
+                recv_gap = s.get('max_gap_ms') or 0
+                stamp_gap = s.get('max_stamp_gap_ms')
+                if stamp_gap is not None:
+                    # 送信側の時刻で見て途切れていれば本当の欠損
+                    if stamp_gap > GAP_WARN_MS:
+                        warnings.append(f'{t}: 最大 {stamp_gap} ms 欠損 (送信時刻で途切れ)')
+                    elif recv_gap > GAP_WARN_MS:
+                        notes.append(f'{t}: 受信が最大 {recv_gap} ms 遅れてまとめて届いた '
+                                     f'(送信時刻の間隔は最大 {stamp_gap} ms で欠損なし)')
+                elif recv_gap > GAP_WARN_MS:
+                    warnings.append(f'{t}: 最大 {recv_gap} ms 途切れた')
             meta.update({
                 'stop_time': _now_iso(),
                 'duration_sec': round(duration, 3),
+                'ready_after_sec': self._ready_after,
                 'outcome': 'unlabeled',
                 'topic_summary': summary,
                 'warnings': warnings,
+                'notes': notes,
                 'bag_sha256': hash_bag_dir(ep / 'bag'),
             })
             _dump_yaml(ep / 'episode.yaml', meta)
             for w in warnings:
                 self.get_logger().warn(f'[episode {self._index:06d}] {w}')
+            for nt in notes:
+                self.get_logger().info(f'[episode {self._index:06d}] {nt}')
             msg = f'■ 保存 episode {self._index:06d} ({duration:.1f} s) -> {ep}'
             self._last_dir = ep
             self._proc, self._ep_dir, self._ep_t0 = None, None, None
@@ -370,7 +479,11 @@ class BagRecorderNode(Node):
     # ── サービス ────────────────────────────────────────────────────────
     def _reply(self, rs, ok_msg):
         rs.success, rs.message = ok_msg
-        (self.get_logger().info if rs.success else self.get_logger().warn)(rs.message)
+        # rclpy は同じ呼び出し箇所で重大度を変えると ValueError になるので分ける
+        if rs.success:
+            self.get_logger().info(rs.message)
+        else:
+            self.get_logger().warning(rs.message)
         return rs
 
     def _srv_start(self, rq, rs):
