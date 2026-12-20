@@ -92,6 +92,8 @@ ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py force_sour
 - [アルゴリズムまわり](docs/algorithm.md) 
 - [FSR の校正](docs/fsr_calibration.md)
 - [学習データの収集 (rosbag)](docs/data_collection.md)
+- [LeRobot Dataset への変換](docs/dataset_conversion.md)
+- [SmolVLA の学習 (Google Colab 用ノートブック)](notebooks/train_smolvla_scara_colab.ipynb)
 
 ## テスト (実機不要)
 

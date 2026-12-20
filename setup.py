@@ -32,6 +32,7 @@ setup(
             'scara_joy_teleop = my_scara_force_control_calculator.joy_teleop_node:main',
             'fsr_force_sensor = my_scara_force_control_calculator.fsr_sensor_node:main',
             'scara_bag_recorder = my_scara_force_control_calculator.bag_recorder_node:main',
+            'scara_rosbag_to_lerobot = my_scara_force_control_calculator.rosbag_to_lerobot:main',
         ],
     },
 )
