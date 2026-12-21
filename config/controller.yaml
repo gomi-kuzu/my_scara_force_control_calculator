@@ -10,6 +10,8 @@ scara_cartesian_controller:
     # 参照関節角 /scara/cmd_reference_joints (学習済みポリシーの出力) に近づける速さの上限
     # 収集時の操作は最大 0.05 m/s なので、遅れを取り戻せるようにわずかに大きくする
     reference_timeout: 0.2          # [s] 途絶えたらその場で止まる
+    reference_require_deadman: true # L2 を押している間だけ参照に従う (policy.yaml の require_deadman とは別に、ここでも見る)
+    deadman_timeout: 0.3            # [s] ゲームパッドのノードが止まったとき用
     reference_max_linear_speed: 0.06  # [m/s]
     reference_max_yaw_speed: 1.0    # [rad/s]
     reference_max_tilt_speed: 1.0   # [rad/s]

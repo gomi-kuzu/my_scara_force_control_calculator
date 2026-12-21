@@ -50,6 +50,8 @@ def ctrl(ctx, urdf_path):
     node = CartesianControllerNode(context=ctx, parameter_overrides=[
         Parameter('urdf_path', value=urdf_path)])
     node._on_state(_js(HOME))
+    node._deadman_timeout = 60.0
+    node._on_deadman(Bool(data=True))
     yield node
     node.destroy_node()
 
@@ -151,6 +153,30 @@ def test_reference_cancel_timeout_and_manual_priority(ctrl):
     ctrl._on_twist(tw)
     ctrl._loop()
     assert ctrl._x_ref[0] < x[0]
+
+
+def test_controller_stops_on_deadman_release_even_if_references_keep_coming(ctrl):
+    """ポリシーが別の PC で、離したことが伝わらず参照が届き続けても、その場で止まる."""
+    tgt = _js(_target(ctrl, 0.03))
+    ctrl._on_reference(tgt)
+    ctrl._loop()
+    x = ctrl._x_ref.copy()
+    ctrl._on_deadman(Bool(data=False))
+    for _ in range(10):
+        ctrl._on_reference(tgt)
+        ctrl._loop()
+    assert np.allclose(ctrl._x_ref, x)
+    ctrl._on_deadman(Bool(data=True))                    # 押し直しても古い参照では動かない
+    ctrl._loop()
+    assert np.allclose(ctrl._x_ref, x)
+    ctrl._on_reference(tgt)
+    ctrl._loop()
+    assert not np.allclose(ctrl._x_ref, x)
+    x = ctrl._x_ref.copy()
+    ctrl._deadman_time -= 100.0                          # ゲームパッドのノードが止まった
+    ctrl._on_reference(tgt)
+    ctrl._loop()
+    assert np.allclose(ctrl._x_ref, x)
 
 
 def test_bad_references_are_ignored(ctrl):

@@ -5,7 +5,7 @@ scara_policy:
     publish_rate: 50.0        # [Hz] 参照関節角を出す周期 (チャンクを線形補間する)
     replan_interval: 0.5      # [s] 観測を取り直して推論する間隔。チャンク長 (50 / 30 fps = 1.67 s) より十分短く
     blend_time: 0.2           # [s] 新しいチャンクへ滑らかに切り替える時間
-    require_deadman: true     # L2 を押している間だけ動かす
+    require_deadman: true     # L2 を押している間だけ動かす (コントローラ側の reference_require_deadman でも見ている)
     require_force: true       # /scara/tool_force が来ていないと動かさない (力が来ないと手先が柔らかくならない)
     state_timeout: 0.2        # [s]
     image_timeout: 0.3        # [s]

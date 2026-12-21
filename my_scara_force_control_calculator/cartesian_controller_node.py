@@ -7,6 +7,7 @@
     /scara/home_request (Bool)        True の間、基本姿勢へ関節空間でゆっくり戻る (速度指令より優先)
     /scara/cmd_reference_joints (JointState) 参照関節角 J1..J4 [rad] (学習済みポリシーの出力)。
                                       x_ref をこの姿勢へ速度制限つきで近づける。空のメッセージで取り消し。
+                                      デッドマン (/scara/deadman) を押している間だけ効く。
                                       優先順位は 基本姿勢への復帰 > 0 でない速度指令 > 参照関節角
           │
           ▼  周期ごとに
@@ -73,6 +74,10 @@ class CartesianControllerNode(Node):
         p('min_elbow_deg', 5.0)              # 肘角がこれ未満 (伸びきり付近) には入らない
         # 参照関節角 (ポリシーの出力) に近づける速さの上限
         p('reference_timeout', 0.2)          # [s] 途絶えたらその場で止まる
+        # デッドマンはここでも直接見る。ポリシーが別の PC で動いていて通信が悪くても、離せばすぐ止まるように
+        p('reference_require_deadman', True)
+        p('deadman_topic', '/scara/deadman')
+        p('deadman_timeout', 0.3)            # [s]
         p('reference_max_linear_speed', 0.06)  # [m/s]
         p('reference_max_yaw_speed', 1.0)    # [rad/s]
         p('reference_max_tilt_speed', 1.0)   # [rad/s]
@@ -105,6 +110,8 @@ class CartesianControllerNode(Node):
         self._max_yaw = float(g('max_yaw_speed'))
         self._max_tilt = float(g('max_tilt_speed'))
         self._ref_timeout = float(g('reference_timeout'))
+        self._ref_need_deadman = bool(g('reference_require_deadman'))
+        self._deadman_timeout = float(g('deadman_timeout'))
         self._ref_max_lin = float(g('reference_max_linear_speed'))
         self._ref_max_yaw = float(g('reference_max_yaw_speed'))
         self._ref_max_tilt = float(g('reference_max_tilt_speed'))
@@ -133,6 +140,7 @@ class CartesianControllerNode(Node):
         self._twist_time = None
         self._ref_target = None    # 参照関節角の指令 (x, y, yaw, q4)
         self._ref_time = None
+        self._deadman_time = None  # 最後に「押している」を受け取った時刻 (離したら None)
         self._force_world = np.zeros(3)
         self._force_time = None
         self._blocked_log_time = 0.0
@@ -154,6 +162,7 @@ class CartesianControllerNode(Node):
         self.create_subscription(TwistStamped, g('twist_topic'), self._on_twist, 10)
         self.create_subscription(WrenchStamped, g('force_topic'), self._on_force, 10)
         self.create_subscription(JointState, g('reference_command_topic'), self._on_reference, qos)
+        self.create_subscription(Bool, g('deadman_topic'), self._on_deadman, 10)
         self.create_subscription(Bool, g('home_topic'), self._on_home, 10)
         self.create_timer(self._dt, self._loop)
 
@@ -220,6 +229,13 @@ class CartesianControllerNode(Node):
             return
         self._ref_target = np.append(self._kin.fk(q), q[3])
         self._ref_time = self._now()
+
+    def _on_deadman(self, msg: Bool):
+        self._deadman_time = self._now() if msg.data else None
+
+    def _reference_allowed(self, now: float) -> bool:
+        return not self._ref_need_deadman or (
+            self._deadman_time is not None and now - self._deadman_time < self._deadman_timeout)
 
     def _reference_velocity(self, dt: float) -> np.ndarray:
         """x_ref と q4 を参照へ近づける速度 (vx, vy, yaw, tilt). 上限つき."""
@@ -310,6 +326,8 @@ class CartesianControllerNode(Node):
         v[3] = float(np.clip(v[3], -self._max_tilt, self._max_tilt))
 
         # 参照関節角 (手動の速度指令が入っている間は手動を優先)
+        if not self._reference_allowed(now):
+            self._ref_target = None         # 押し直したときに古い参照で動き出さないよう捨てる
         if (self._ref_target is not None and not np.any(v)
                 and now - self._ref_time < self._ref_timeout):
             v = self._reference_velocity(dt)

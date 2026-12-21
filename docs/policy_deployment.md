@@ -15,6 +15,7 @@ FSR ─────────────────────────�
 - ポリシーの出力は、学習データの action と同じ「アドミッタンスのずれ $`e`$ を含まない参照」。関節指令には直接流さず、コントローラの $`x_\text{ref}`$ に入れる。外力への反応は収集時と同じコントローラが受け持つ。
 - コントローラは $`x_\text{ref}`$ を参照へ、速度の上限 (`reference_max_*`) を付けて近づける。1 N を超える力を受けている間は、力に逆らう向きには進めない (収集時の操作と同じ規則)。
 - 推論は別スレッドで 0.5 s ごとに行い、アクションチャンク (50 個 = 1.67 s) を 50 Hz に補間して出す。チャンクは画像の撮影時刻を起点に再生するので、推論時間の分は読み飛ばされる。新しいチャンクへは 0.2 s かけて切り替える。
+- デッドマン (L2) は `scara_policy` だけでなくコントローラも直接見る。通信が悪くても、離せばすぐ止まる。
 - 指令の優先順位は 基本姿勢への復帰 > 手動の速度指令 > ポリシー。
 
 ## 2. 起動
@@ -41,6 +42,37 @@ ros2 launch my_scara_force_control_calculator scara_policy.launch.py \
 | `with_robot` | `true` | `false`: `scara_policy` だけ起動する |
 
 そのほかの設定は [config/policy.yaml](../config/policy.yaml)。
+
+### ロボットと推論を別の PC で動かす
+
+ロボット・FSR・カメラ・ゲームパッドはノート PC、推論はデスクトップにする場合。
+アドミッタンスの制御はノート PC の中で完結するので、手先の柔らかさはネットワークの遅れに影響されない。
+
+```bash
+export ROS_DOMAIN_ID=42      # 両方の PC で同じ値にする
+
+# ノート PC (GPU・lerobot・モデルは不要)
+ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py \
+  force_source:=fsr use_camera:=true stretch_per_joint:="[10,10,10,12]"
+
+# デスクトップ
+ros2 launch my_scara_force_control_calculator scara_policy.launch.py with_robot:=false \
+  policy_path:=... single_task:="..."
+```
+
+- `scara_gamepad.launch.py` の `stretch_per_joint` の既定値は収集時と違うので、必ず指定する。
+- 両方の PC で、同じコミットのこのパッケージを使う。
+- **時計を合わせる** (両方に chrony を入れ、`chronyc tracking` の `System time` が 10 ms 程度以下)。画像・関節角の時刻をデスクトップの時計と比べるため。ノート PC が 0.2 s 以上遅れていると開始できず、進んでいると古い画像を検出できない。
+- 同じ LAN につなぐ。ルーターのプライバシーセパレーター (AP isolation) は切る。wifi は 5 GHz 帯が無難。
+- 画像が 0.3 s 以上途切れると一時停止し、届けば再開する。
+
+起動前に、デスクトップで通信を確認する:
+
+```bash
+ros2 topic hz /scara/camera/wrist/image_raw/compressed      # 約 30 Hz
+ros2 topic delay /scara/camera/wrist/image_raw/compressed   # 安定して 0.1 s 未満。負なら時計がずれている
+ros2 topic hz /scara/joint_states                           # 約 50 Hz
+```
 
 ## 3. 操作
 
