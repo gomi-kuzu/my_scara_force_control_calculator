@@ -38,3 +38,6 @@ scara_joy_teleop:
     # FSR のゼロ点を取り直す (何も触れていないときに押す。-1 で無効)
     fsr_node: /fsr_force_sensor
     button_fsr_zero: 2        # □ (SDL X)
+    # 学習済みポリシーの開始 / 停止 (scara_policy。動くのは L2 を押している間だけ。-1 で無効)
+    policy_node: /scara_policy
+    button_policy_toggle: 10  # R1

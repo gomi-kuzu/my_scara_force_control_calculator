@@ -7,6 +7,12 @@ scara_cartesian_controller:
     max_joint_velocity_deg_s: 30.0  # ドライバの max_velocity_deg_s と揃える (launch で上書き)
     joint_limit_margin_deg: 1.0
     min_elbow_deg: 5.0              # 肘角 (J2 + 45°) がこれ未満 = 伸びきり付近には入らない
+    # 参照関節角 /scara/cmd_reference_joints (学習済みポリシーの出力) に近づける速さの上限
+    # 収集時の操作は最大 0.05 m/s なので、遅れを取り戻せるようにわずかに大きくする
+    reference_timeout: 0.2          # [s] 途絶えたらその場で止まる
+    reference_max_linear_speed: 0.06  # [m/s]
+    reference_max_yaw_speed: 1.0    # [rad/s]
+    reference_max_tilt_speed: 1.0   # [rad/s]
     # 基本姿勢への復帰 (ゲームパッドの SELECT/SHARE を L2 と同時に押している間)
     # 手先 (125, 6) mm, yaw 0 (棒が真正面 +X)。手前に引いた姿勢から前に伸ばして作業する前提:
     #   前 +71 mm / 後ろ -20 mm / 左 +130 mm / 右 -28 mm (2026-12-20 検討)

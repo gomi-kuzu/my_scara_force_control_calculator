@@ -1,0 +1,16 @@
+# 学習済みポリシー (SmolVLA) のデプロイ。policy_path / single_task / device は launch の引数で渡す
+scara_policy:
+  ros__parameters:
+    fps: 30.0                 # 学習データの fps (アクションチャンクの 1 要素の間隔)
+    publish_rate: 50.0        # [Hz] 参照関節角を出す周期 (チャンクを線形補間する)
+    replan_interval: 0.5      # [s] 観測を取り直して推論する間隔。チャンク長 (50 / 30 fps = 1.67 s) より十分短く
+    blend_time: 0.2           # [s] 新しいチャンクへ滑らかに切り替える時間
+    require_deadman: true     # L2 を押している間だけ動かす
+    require_force: true       # /scara/tool_force が来ていないと動かさない (力が来ないと手先が柔らかくならない)
+    state_timeout: 0.2        # [s]
+    image_timeout: 0.3        # [s]
+    force_timeout: 0.5        # [s]
+    input_timeout: 0.3        # [s] デッドマン・手動操作
+    start_margin_deg: 5.0     # 開始時の関節角が、学習データの範囲からこれ以上外れていたら開始しない
+    action_margin_deg: 2.0    # 出力を、学習データの action の範囲 + この余裕に制限する
+    max_duration: 120.0       # [s] 開始からこの時間で自動停止 (0 で無効)。学習データは平均 38 s

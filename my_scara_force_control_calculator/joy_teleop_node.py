@@ -11,6 +11,7 @@ joy_node と違い、コントローラの機種によらず同じ番号にな�
     L1 (任意)                 : 疑似的な外力 (センサの代わりにアドミッタンスを試す)
   右手 (データ収集。scara_bag_recorder のサービスを呼ぶ。デッドマン不要):
     ○ (B)  : 記録の開始 / 停止       △ (Y)  : 直前のエピソードを成功    × (A)  : 直前のエピソードを失敗
+    R1     : 学習済みポリシーの開始 / 停止 (scara_policy)。動くのは L2 を押している間だけ
 
 安全策: デッドマンを押した瞬間にすでに入っている操作入力 (十字キー・スティック・復帰ボタン) は、
 一度中立に戻るまで無視する。押した瞬間に勝手に動き出すのを防ぐ。無視した入力はログに出す。
@@ -40,6 +41,7 @@ class JoyTeleopNode(Node):
         p('joy_topic', '/joy')
         p('twist_topic', '/scara/cmd_twist')
         p('home_topic', '/scara/home_request')
+        p('deadman_topic', '/scara/deadman')   # デッドマンの状態 (ポリシーのノードが見る)
         p('rate', 30.0)
         p('joy_timeout', 0.5)
         p('require_deadman', True)
@@ -77,6 +79,8 @@ class JoyTeleopNode(Node):
         p('button_mark_failure', 0)    # × (SDL A)
         p('fsr_node', '/fsr_force_sensor')
         p('button_fsr_zero', 2)        # □ (SDL X): FSR のゼロ点を取り直す
+        p('policy_node', '/scara_policy')
+        p('button_policy_toggle', 10)  # R1: ポリシーの開始 / 停止
 
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self._cfg = {n: g(n) for n in (
@@ -92,6 +96,7 @@ class JoyTeleopNode(Node):
         self._latched = set()      # 中立に戻るまで無視する入力
         self._twist_pub = self.create_publisher(TwistStamped, g('twist_topic'), 10)
         self._home_pub = self.create_publisher(Bool, g('home_topic'), 10)
+        self._deadman_pub = self.create_publisher(Bool, g('deadman_topic'), 10)
         rec = g('recorder_node').rstrip('/')
         self._rec_buttons = {}
         for param, srv in (('button_record_toggle', 'toggle_episode'),
@@ -103,6 +108,10 @@ class JoyTeleopNode(Node):
         idx = int(g('button_fsr_zero'))
         if idx >= 0:
             self._rec_buttons[idx] = self.create_client(Trigger, f"{g('fsr_node').rstrip('/')}/zero")
+        idx = int(g('button_policy_toggle'))
+        if idx >= 0:
+            self._rec_buttons[idx] = self.create_client(
+                Trigger, f"{g('policy_node').rstrip('/')}/toggle")
         self._rec_prev = {i: False for i in self._rec_buttons}
         self._recording = None
         if self._rec_buttons:
@@ -206,7 +215,7 @@ class JoyTeleopNode(Node):
         return vx, vy, wz, wt, force, home
 
     def _record_buttons(self, msg: Joy):
-        """右手のボタン: 押した瞬間に 1 回だけレコーダーのサービスを呼ぶ."""
+        """右手のボタン: 押した瞬間に 1 回だけ割り当てたサービス (Trigger) を呼ぶ."""
         for i, cli in self._rec_buttons.items():
             pressed = self._button(msg, i)
             if pressed and not self._rec_prev[i]:
@@ -214,7 +223,8 @@ class JoyTeleopNode(Node):
                     self.get_logger().warn(f'{cli.srv_name} がありません (ノードを起動していない?)')
                 else:
                     fut = cli.call_async(Trigger.Request())
-                    fut.add_done_callback(self._on_record_reply)
+                    label = cli.srv_name.strip('/').split('/')[0]
+                    fut.add_done_callback(lambda f, label=label: self._on_reply(f, label))
             self._rec_prev[i] = pressed
 
     def _on_recording(self, msg: Bool):
@@ -222,17 +232,17 @@ class JoyTeleopNode(Node):
             self.get_logger().info('[記録] ● 記録中。操作を始めてください' if msg.data else '[記録] ■ 停止')
         self._recording = msg.data
 
-    def _on_record_reply(self, fut):
+    def _on_reply(self, fut, label):
         try:
             r = fut.result()
         except Exception as e:  # noqa: BLE001
-            self.get_logger().error(f'レコーダーの呼び出しに失敗: {e}')
+            self.get_logger().error(f'[{label}] 呼び出しに失敗: {e}')
             return
         # rclpy は同じ呼び出し箇所で重大度を変えると ValueError になるので分ける
         if r.success:
-            self.get_logger().info(f'[記録] {r.message}')
+            self.get_logger().info(f'[{label}] {r.message}')
         else:
-            self.get_logger().warning(f'[記録] {r.message}')
+            self.get_logger().warning(f'[{label}] {r.message}')
 
     def _loop(self):
         stamp = self.get_clock().now().to_msg()
@@ -250,6 +260,7 @@ class JoyTeleopNode(Node):
         tw.twist.angular.z, tw.twist.angular.y = wz, wt
         self._twist_pub.publish(tw)
         self._home_pub.publish(Bool(data=bool(home)))
+        self._deadman_pub.publish(Bool(data=bool(self._was_enabled)))
         if self._force_pub is not None:
             d = self._cfg['fake_force_direction']
             w = WrenchStamped()

@@ -16,6 +16,7 @@ fsr_force_sensor (Arduino + FSR) ──────/scara/tool_force────
 | `scara_cartesian_controller` | 速度指令の積分 + アドミッタンス + 解析 IK → 関節指令 |
 | `fsr_force_sensor` | Arduino UNO の AD 値 → 力 [N] (`WrenchStamped`, tool0 座標) |
 | `scara_bag_recorder` | 学習データの記録 (1 エピソード = 1 MCAP bag + メタデータ) |
+| `scara_policy` | 学習済みポリシー (SmolVLA) の推論 → 参照関節角。アドミッタンスは効いたまま |
 
 ## 操作 (PlayStation 配置, 左手)
 
@@ -40,6 +41,7 @@ fsr_force_sensor (Arduino + FSR) ──────/scara/tool_force────
 | △ | 直前のエピソードを成功にする |
 | × | 直前のエピソードを失敗にする |
 | □ | FSR のゼロ点を取り直す (何も触れていないときに押す) |
+| R1 | 学習済みポリシーの開始 / 停止 (`scara_policy` を起動しているとき。動くのは L2 を押している間だけ) |
 
 ## アドミッタンス制御
 
@@ -94,6 +96,7 @@ ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py force_sour
 - [学習データの収集 (rosbag)](docs/data_collection.md)
 - [LeRobot Dataset への変換](docs/dataset_conversion.md)
 - [SmolVLA の学習 (Google Colab 用ノートブック)](notebooks/train_smolvla_scara_colab.ipynb)
+- [学習済みポリシーのデプロイ](docs/policy_deployment.md)
 
 ## テスト (実機不要)
 

@@ -5,9 +5,12 @@
     /scara/tool_force (WrenchStamped) 手先にかかる外力 [N] (frame_id: tool0 または base_link)
     /scara/joint_states (JointState)  ドライバからの現在角 (起動時の初期化にだけ使う)
     /scara/home_request (Bool)        True の間、基本姿勢へ関節空間でゆっくり戻る (速度指令より優先)
+    /scara/cmd_reference_joints (JointState) 参照関節角 J1..J4 [rad] (学習済みポリシーの出力)。
+                                      x_ref をこの姿勢へ速度制限つきで近づける。空のメッセージで取り消し。
+                                      優先順位は 基本姿勢への復帰 > 0 でない速度指令 > 参照関節角
           │
           ▼  周期ごとに
-    ① 目標姿勢 x_ref = [x, y, yaw] を速度指令で積分 (J4 は角度で積分)
+    ① 目標姿勢 x_ref = [x, y, yaw] を速度指令で積分、または参照関節角へ近づける (J4 は角度のまま)
     ② 外力をベース座標の水平成分にしてアドミッタンス M·ë + D·ė + K·e = F を 1 周期進める
     ③ x_cmd = x_ref + e を解析 IK で関節角にし、範囲・特異点・関節速度を確認
           │
@@ -16,8 +19,8 @@
     ~/reference_joint_states (JointState, rad)  アドミッタンスのずれ e を除いた操作の目標 (x_ref, q4) の関節角
                                                (学習データの action 候補。e を含む指令は /scara/joint_commands)
 
-③ で解けない/範囲外なら、まず e を据え置いて x_ref だけ進められるか試し、それも駄目なら
-その周期は動かない (アンチワインドアップ: e の速度は捨てる)。
+③ で解けない/範囲外なら、e を据え置いて x_ref だけ -> x_ref を据え置いて e だけ、の順に試し、
+どちらも駄目ならその周期は動かない (アンチワインドアップ: e を据え置くときは e の速度を捨てる)。
 """
 
 from __future__ import annotations
@@ -57,6 +60,7 @@ class CartesianControllerNode(Node):
         p('twist_topic', '/scara/cmd_twist')
         p('force_topic', '/scara/tool_force')
         p('home_topic', '/scara/home_request')
+        p('reference_command_topic', '/scara/cmd_reference_joints')
         p('base_frame', 'base_link')
         p('rate', 50.0)
         p('twist_timeout', 0.3)
@@ -67,6 +71,11 @@ class CartesianControllerNode(Node):
         p('max_joint_velocity_deg_s', 30.0)  # 指令の関節速度上限 (ドライバと揃える)
         p('joint_limit_margin_deg', 1.0)
         p('min_elbow_deg', 5.0)              # 肘角がこれ未満 (伸びきり付近) には入らない
+        # 参照関節角 (ポリシーの出力) に近づける速さの上限
+        p('reference_timeout', 0.2)          # [s] 途絶えたらその場で止まる
+        p('reference_max_linear_speed', 0.06)  # [m/s]
+        p('reference_max_yaw_speed', 1.0)    # [rad/s]
+        p('reference_max_tilt_speed', 1.0)   # [rad/s]
         # 基本姿勢への復帰 (home_request が True の間)
         p('home_joint_positions_deg', [73.0, 71.5, -1.5, 0.0])
         p('home_speed_deg_s', 10.0)         # 最も大きく動く関節の速度 (全関節が同時に着く)
@@ -95,6 +104,10 @@ class CartesianControllerNode(Node):
         self._max_lin = float(g('max_linear_speed'))
         self._max_yaw = float(g('max_yaw_speed'))
         self._max_tilt = float(g('max_tilt_speed'))
+        self._ref_timeout = float(g('reference_timeout'))
+        self._ref_max_lin = float(g('reference_max_linear_speed'))
+        self._ref_max_yaw = float(g('reference_max_yaw_speed'))
+        self._ref_max_tilt = float(g('reference_max_tilt_speed'))
         self._qd_max = math.radians(float(g('max_joint_velocity_deg_s')))
         self._margin = math.radians(float(g('joint_limit_margin_deg')))
         self._min_elbow = math.radians(float(g('min_elbow_deg')))
@@ -118,6 +131,8 @@ class CartesianControllerNode(Node):
         self._elbow_sign = 1.0
         self._twist = np.zeros(4)  # vx, vy, yaw rate, tilt rate
         self._twist_time = None
+        self._ref_target = None    # 参照関節角の指令 (x, y, yaw, q4)
+        self._ref_time = None
         self._force_world = np.zeros(3)
         self._force_time = None
         self._blocked_log_time = 0.0
@@ -138,6 +153,7 @@ class CartesianControllerNode(Node):
         self.create_subscription(JointState, g('state_topic'), self._on_state, qos)
         self.create_subscription(TwistStamped, g('twist_topic'), self._on_twist, 10)
         self.create_subscription(WrenchStamped, g('force_topic'), self._on_force, 10)
+        self.create_subscription(JointState, g('reference_command_topic'), self._on_reference, qos)
         self.create_subscription(Bool, g('home_topic'), self._on_home, 10)
         self.create_timer(self._dt, self._loop)
 
@@ -178,6 +194,44 @@ class CartesianControllerNode(Node):
         t = msg.twist
         self._twist = np.array([t.linear.x, t.linear.y, t.angular.z, t.angular.y], dtype=float)
         self._twist_time = self._now()
+
+    def _on_reference(self, msg: JointState):
+        """参照関節角. アドミッタンスのずれを含まない目標なので、x_ref 側に入れる."""
+        if self._q is None:
+            return
+        if not msg.name:                    # 空 = 取り消し (途絶を待たずに止める)
+            self._ref_target = None
+            return
+        pos = dict(zip(msg.name, msg.position))
+        if not all(n in pos for n in self._names):
+            return
+        q = np.array([pos[n] for n in self._names], dtype=float)
+        if not np.all(np.isfinite(q)):
+            self._ref_target = None
+            self.get_logger().error('参照関節角に NaN / inf があります。無視します',
+                                    throttle_duration_sec=2.0)
+            return
+        m = self._margin + 1e-4             # FK -> IK の丸めで範囲外と判定されないよう少し内側
+        q = np.clip(q, self._kin.lower + m, self._kin.upper - m)
+        if self._kin.elbow(q) * self._elbow_sign < self._min_elbow:
+            self._ref_target = None
+            self.get_logger().warn('参照関節角の肘の向きが逆か、特異点に近いので無視します',
+                                   throttle_duration_sec=2.0)
+            return
+        self._ref_target = np.append(self._kin.fk(q), q[3])
+        self._ref_time = self._now()
+
+    def _reference_velocity(self, dt: float) -> np.ndarray:
+        """x_ref と q4 を参照へ近づける速度 (vx, vy, yaw, tilt). 上限つき."""
+        t = self._ref_target
+        v = np.array([t[0] - self._x_ref[0], t[1] - self._x_ref[1],
+                      wrap(t[2] - self._x_ref[2]), t[3] - self._q[3]]) / dt
+        lin = float(np.hypot(v[0], v[1]))
+        if lin > self._ref_max_lin:
+            v[:2] *= self._ref_max_lin / lin
+        v[2] = float(np.clip(v[2], -self._ref_max_yaw, self._ref_max_yaw))
+        v[3] = float(np.clip(v[3], -self._ref_max_tilt, self._ref_max_tilt))
+        return v
 
     def _on_home(self, msg: Bool):
         self._home_req = bool(msg.data)
@@ -255,6 +309,11 @@ class CartesianControllerNode(Node):
         v[2] = float(np.clip(v[2], -self._max_yaw, self._max_yaw))
         v[3] = float(np.clip(v[3], -self._max_tilt, self._max_tilt))
 
+        # 参照関節角 (手動の速度指令が入っている間は手動を優先)
+        if (self._ref_target is not None and not np.any(v)
+                and now - self._ref_time < self._ref_timeout):
+            v = self._reference_velocity(dt)
+
         # 基本姿勢への復帰 (速度指令より優先)
         homing = (self._home_req and self._home_time is not None
                   and now - self._home_time < self._twist_timeout)
@@ -302,19 +361,27 @@ class CartesianControllerNode(Node):
         def cmd_pose(xr, e):
             return np.array([xr[0] + e[0], xr[1] + e[1], xr[2]])
 
-        # ③ IK. 解けなければ e を据え置き -> 指令も据え置き の順に縮退
+        # ③ IK. 解けなければ 順に縮退: e を据え置き -> x_ref を据え置き (e だけ進める) -> 両方据え置き
+        #    「e だけ進める」がないと、可動範囲の端で外向きの指令 (ポリシーは出し続ける) が入っている間、
+        #    力を抜いても e が戻らず、押されても逃げなくなる
+        x_wanted = x_ref_new
         q = self._solve(cmd_pose(x_ref_new, e_new), q4_new)
         accepted_e = q is not None
         if q is None:
-            self._adm.hold()
-            e_new, ve_new = self._adm.e, self._adm.v
-            q = self._solve(cmd_pose(x_ref_new, e_new), q4_new)
-        if q is None:
-            x_ref_new = self._x_ref.copy()
-            q = self._solve(cmd_pose(x_ref_new, e_new), q4_new)
+            q = self._solve(cmd_pose(x_ref_new, self._adm.e), q4_new)
             if q is None:
-                q = np.append(self._q[:3], q4_new)  # 現状維持 (J4 だけ動かす)
-            if np.any(v[:3] != 0.0) and now - self._blocked_log_time > 2.0:
+                x_ref_new = self._x_ref.copy()
+                q = self._solve(cmd_pose(x_ref_new, e_new), q4_new)
+                accepted_e = q is not None
+            if not accepted_e:
+                self._adm.hold()
+                e_new, ve_new = self._adm.e, self._adm.v
+            if q is None:
+                q = self._solve(cmd_pose(x_ref_new, e_new), q4_new)
+                if q is None:
+                    q = np.append(self._q[:3], q4_new)  # 現状維持 (J4 だけ動かす)
+            if (x_ref_new is not x_wanted and np.any(v[:3] != 0.0)
+                    and now - self._blocked_log_time > 2.0):
                 self._blocked_log_time = now
                 self.get_logger().warn('可動範囲 / 特異点の手前で停止しています')
 

@@ -190,6 +190,10 @@ q_4' = \mathrm{clip}\!\left(q_4 + \omega_t \Delta t,\ q_4^\text{min} + m,\ q_4^\
 
 ($`m`$ は可動範囲のマージン、既定 $`1^\circ`$)。指令が `twist_timeout` (0.3 s) 以上途絶えたら $`\boldsymbol{v} = 0`$。
 
+学習済みポリシーの参照関節角 (`/scara/cmd_reference_joints`) が来ているときは、$`\text{FK}`$ で手先の目標 $`\boldsymbol{x}_\text{tgt}`$ にし、
+$`\boldsymbol{v} = (\boldsymbol{x}_\text{tgt} - \boldsymbol{x}_\text{ref}) / \Delta t`$ を上限 (`reference_max_*`) で切ったものを速度指令の代わりに使う (J4 も同様)。
+以降の処理は手動操作と同じ。0 でない手動の速度指令があれば、そちらを優先する。
+
 ### 4.2 アドミッタンス (5 章)
 
 外力から、手先のずれ $`\boldsymbol{e} \in \mathbb{R}^2`$ の候補 $`\boldsymbol{e}'`$ を 1 周期分計算する。
@@ -214,9 +218,13 @@ q_4' = \mathrm{clip}\!\left(q_4 + \omega_t \Delta t,\ q_4^\text{min} + m,\ q_4^\
 |---|---|---|
 | 1 | $`\boldsymbol{x}_\text{ref}' + \boldsymbol{e}'`$ | 通常 |
 | 2 | $`\boldsymbol{x}_\text{ref}' + \boldsymbol{e}`$ | ずれを据え置き、ずれの速度を 0 にする (アンチワインドアップ) |
-| 3 | $`\boldsymbol{x}_\text{ref} + \boldsymbol{e}`$ | 操作指令も進めない (その周期は J4 以外止まる) |
+| 3 | $`\boldsymbol{x}_\text{ref} + \boldsymbol{e}'`$ | 操作指令を据え置き、ずれだけ進める |
+| 4 | $`\boldsymbol{x}_\text{ref} + \boldsymbol{e}`$ | 操作指令も進めない (その周期は J4 以外止まる) |
 
-2 で速度を捨てるのは、壁に押し付けた状態で仮想の速度が溜まり続け、離れた瞬間に飛び出すのを防ぐため。
+3 がないと、可動範囲の端で外向きの指令が続いている間、力を抜いてもずれが戻らず、押されても逃げなくなる
+(指令を出し続けるポリシーで起きやすい)。
+
+2 と 4 で速度を捨てるのは、壁に押し付けた状態で仮想の速度が溜まり続け、離れた瞬間に飛び出すのを防ぐため。
 
 ### 4.4 関節速度の上限
 
