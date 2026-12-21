@@ -307,18 +307,13 @@ $`\omega_n \approx 14.1`$ rad/s, $`\zeta \approx 0.99`$ (ほぼ臨界減衰)。5
 
 1. **座標変換**: センサの力は tool0 座標で届くので、ベース座標に直して水平成分だけ使う。
 
-   ```math
-   \boldsymbol{F}_\text{base} = R_\text{tool}\,\boldsymbol{F}_\text{tool},\qquad
-   \boldsymbol{F} = (F_{\text{base},x},\ F_{\text{base},y})^\top
-   ```
+   $`\displaystyle \boldsymbol{F}_\text{base} = R_\text{tool}\,\boldsymbol{F}_\text{tool},\qquad \boldsymbol{F} = (F_{\text{base},x},\ F_{\text{base},y})^\top`$
 
 2. **上限**: $`|\boldsymbol{F}_\text{tool}| > F_\text{max}`$ (既定 30 N) なら $`F_\text{max}`$ に縮める (異常値対策)。
 
 3. **不感帯**: 小さな力 (ノイズ) で動かないよう、大きさから $`\delta`$ (既定 0.3 N) を引く。向きは変えない。
 
-   ```math
-   \boldsymbol{F} \leftarrow \frac{\max(0,\ |\boldsymbol{F}| - \delta)}{|\boldsymbol{F}|}\,\boldsymbol{F}
-   ```
+   $`\displaystyle \boldsymbol{F} \leftarrow \frac{\max(0,\ |\boldsymbol{F}| - \delta)}{|\boldsymbol{F}|}\,\boldsymbol{F}`$
 
    このため定常のずれは $`(|\boldsymbol{F}| - \delta)/K`$ になる。
 
@@ -405,15 +400,11 @@ $`K`$ を大きく・$`M`$ を小さくして $`\omega_n`$ を上げると、$`\
 1. **ゼロ点**: 起動直後の $`N`$ サンプル (既定 50) の中央値を $`u_0`$ とする
 2. **校正表**: 実測した点 $`(u^{(j)}, f^{(j)})`$ の間を直線補間する
 
-   ```math
-   \hat f = \mathrm{interp}\!\left(\max(0,\ u - u_0);\ \lbrace u^{(j)} \rbrace,\ \lbrace f^{(j)} \rbrace\right)
-   ```
+   $`\displaystyle \hat f = \mathrm{interp}\!\left(\max(0,\ u - u_0);\ \lbrace u^{(j)} \rbrace,\ \lbrace f^{(j)} \rbrace\right)`$
 
 3. **ローパス** (1 次、カットオフ $`f_c`$、既定 10 Hz):
 
-   ```math
-   f_k = f_{k-1} + \gamma\,(\hat f_k - f_{k-1}),\qquad \gamma = 1 - e^{-2\pi f_c \Delta t_k}
-   ```
+   $`\displaystyle f_k = f_{k-1} + \gamma\,(\hat f_k - f_{k-1}),\qquad \gamma = 1 - e^{-2\pi f_c \Delta t_k}`$
 
    $`\Delta t_k`$ は実際のサンプル間隔なので、送信間隔がばらついても同じ時定数になる。
 
@@ -421,24 +412,27 @@ $`K`$ を大きく・$`M`$ を小さくして $`\omega_n`$ を上げると、$`\
 
 5. **向き**: FSR は押す力の大きさしか測れないので、センサ面の向き $`\boldsymbol{d}`$ (tool0 座標、既定 $`(0, -1, 0)`$) を固定で与える。
 
-   ```math
-   \boldsymbol{F}_\text{tool} = f_k\,\frac{\boldsymbol{d}}{|\boldsymbol{d}|}
-   ```
+   $`\displaystyle \boldsymbol{F}_\text{tool} = f_k\,\frac{\boldsymbol{d}}{|\boldsymbol{d}|}`$
 
 ---
 
 ## 7. 全体のまとめ
 
 ```mermaid
-flowchart LR
-    pad["ゲームパッド<br/>速度指令 v"] -->|"積分 (4.1)"| xref["操作の目標 x_ref"]
-    xref --> sum(("+"))
-    sum --> xcmd["手先指令 x_cmd"]
-    xcmd -->|"IK (3 章)"| q["関節角 q"]
-    q -->|"関節速度の上限 (4.4)"| drv["ドライバ"]
-
-    fsr["FSR<br/>AD 値 u"] -->|"校正・LPF (6 章)"| f["力の大きさ f"]
-    f -->|"× 向き d, R_tool (5.3)"| F["外力 F"]
-    F -->|"M ë + D ė + K e = F (5 章)"| e["ずれ e"]
+flowchart TB
+    subgraph op["操作 (4 章)"]
+        direction LR
+        pad["ゲームパッド<br/>速度指令 v"] -->|"積分"| xref["操作の目標<br/>x_ref"]
+        xref --> sum(("+"))
+        sum --> xcmd["手先指令<br/>x_cmd"]
+        xcmd -->|"IK"| q["関節角 q"]
+        q -->|"速度の上限"| drv["ドライバ"]
+    end
+    subgraph adm["外力 (5・6 章)"]
+        direction LR
+        fsr["FSR<br/>AD 値 u"] -->|"校正・LPF"| f["力の大きさ f"]
+        f -->|"× d, R_tool"| F["外力 F"]
+        F -->|"M ë + D ė + K e = F"| e["ずれ e"]
+    end
     e --> sum
 ```
