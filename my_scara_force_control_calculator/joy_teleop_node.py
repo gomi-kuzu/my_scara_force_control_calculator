@@ -81,6 +81,10 @@ class JoyTeleopNode(Node):
         p('button_fsr_zero', 2)        # □ (SDL X): FSR のゼロ点を取り直す
         p('policy_node', '/scara_policy')
         p('button_policy_toggle', 10)  # R1: ポリシーの開始 / 停止
+        p('sequencer_node', '/scara_sequencer')
+        p('button_seq_next', 6)        # START: 指示を次の音へ (scara_sequencer)
+        p('button_seq_prev', 7)        # L3: 指示を 1 音戻す
+        p('button_seq_reset', 8)       # R3: 指示を曲の最初へ
 
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self._cfg = {n: g(n) for n in (
@@ -112,6 +116,12 @@ class JoyTeleopNode(Node):
         if idx >= 0:
             self._rec_buttons[idx] = self.create_client(
                 Trigger, f"{g('policy_node').rstrip('/')}/toggle")
+        seq = g('sequencer_node').rstrip('/')
+        for param, srv in (('button_seq_next', 'next'), ('button_seq_prev', 'prev'),
+                           ('button_seq_reset', 'reset')):
+            idx = int(g(param))
+            if idx >= 0:
+                self._rec_buttons[idx] = self.create_client(Trigger, f'{seq}/{srv}')
         self._rec_prev = {i: False for i in self._rec_buttons}
         self._recording = None
         if self._rec_buttons:

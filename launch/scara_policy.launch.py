@@ -9,8 +9,12 @@
     ... dry_run:=true
     # ロボット側は起動済みで、ポリシーだけ起動し直す
     ... with_robot:=false
+    # 指示文を「次に押すキー」で切り替える (--task-mode next_key で作った dataset で学習したモデル)
+    ... use_sequencer:=true sequencer_mode:=manual   # START で次の音へ (人が判断)
+    ... use_sequencer:=true sequencer_mode:=auto     # 打鍵を検出して自動で次の音へ
 
 操作: L2 + SELECT で基本姿勢へ -> R1 で開始 -> L2 を押している間だけ動く -> R1 で停止
+      シーケンサー: START 次の音 / L3 1 音戻す / R3 曲の最初へ
 """
 
 import os
@@ -30,8 +34,15 @@ def generate_launch_description():
     L = LaunchConfiguration
     args = [
         DeclareLaunchArgument('policy_path', description='チェックポイントの pretrained_model ディレクトリ'),
-        DeclareLaunchArgument('single_task', default_value='Press the key 5 on the sampler',
-                              description='タスク文。学習データと同じ文にする'),
+        DeclareLaunchArgument('single_task', default_value='',
+                              description='タスク文。学習データと同じ文にする (use_sequencer:=true なら不要)'),
+        DeclareLaunchArgument('use_sequencer', default_value='false',
+                              description='true: scara_sequencer が曲の順に「次に押すキー」の指示文を出す'),
+        DeclareLaunchArgument('sequencer_mode', default_value='manual',
+                              description='manual: START で次の音へ / auto: 打鍵を検出して次の音へ'),
+        DeclareLaunchArgument('keys_config',
+                              default_value=os.path.join(pkg_dir, 'config', 'sampler_keys.yaml'),
+                              description='キーの位置と曲 (学習データの変換に使ったものと同じにする)'),
         DeclareLaunchArgument('device', default_value='cuda:0'),
         DeclareLaunchArgument('dry_run', default_value='false',
                               description='true: 予測を ~/dry_run_reference に出すだけで、ロボットは動かさない'),
@@ -64,4 +75,12 @@ def generate_launch_description():
                 'device': ParameterValue(L('device'), value_type=str),
                 'dry_run': ParameterValue(L('dry_run'), value_type=bool),
             }]),
+        Node(
+            package='my_scara_force_control_calculator', executable='scara_sequencer',
+            name='scara_sequencer', output='screen',
+            parameters=[{
+                'mode': ParameterValue(L('sequencer_mode'), value_type=str),
+                'keys_config': ParameterValue(L('keys_config'), value_type=str),
+            }],
+            condition=IfCondition(L('use_sequencer'))),
     ])

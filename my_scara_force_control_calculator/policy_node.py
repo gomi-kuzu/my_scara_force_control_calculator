@@ -16,6 +16,10 @@
   - 関節角・画像・力が途絶えていない
 満たさなくなったらその場で止まり、満たせばその時点の観測から推論し直して再開する。
 
+タスク文 (指示文) は single_task パラメータか task_topic (std_msgs/String, scara_sequencer が出す) で
+動作中に差し替えられる。差し替えたら今のチャンクと推論中の結果を捨て、新しい指示ですぐに推論し直す
+(前の指示のチャンクを最後まで実行すると、同じキーを余計に押すことがあるため)。
+
 dry_run:=true では参照を ~/dry_run_reference にだけ出す (ロボットは動かない)。手動で操作しながら、
 /scara_cartesian_controller/reference_joint_states と見比べられる。
 """
@@ -30,6 +34,7 @@ from collections import deque
 import numpy as np
 import rclpy
 from geometry_msgs.msg import TwistStamped, WrenchStamped
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from rclpy.qos import (
     DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data)
@@ -53,6 +58,7 @@ class PolicyNode(Node):
         p('policy_path', '')
         p('device', 'cuda:0')
         p('single_task', '')               # 学習データのタスク文と同じ文。動作中も ros2 param set で変えられる
+        p('task_topic', '/scara/policy_task')  # ここに来た文で single_task を上書き (scara_sequencer)
         p('dry_run', False)
         p('fps', 30.0)
         p('publish_rate', 50.0)
@@ -79,8 +85,7 @@ class PolicyNode(Node):
         self._cfg = {n: g(n) for n in (
             'dry_run', 'replan_interval', 'require_deadman', 'require_force', 'state_timeout',
             'image_timeout', 'force_timeout', 'input_timeout', 'max_duration')}
-        if not g('single_task'):
-            raise RuntimeError('single_task (学習時と同じタスク文) を指定してください')
+        self._task = g('single_task')
         if runner is None:
             if not g('policy_path'):
                 raise RuntimeError('policy_path (pretrained_model のディレクトリ) を指定してください')
@@ -91,7 +96,7 @@ class PolicyNode(Node):
         for _ in range(2):
             t = time.monotonic()
             chunk = runner.infer(np.zeros((480, 640, 3), np.uint8),
-                                 (runner.state_min + runner.state_max) / 2, g('single_task'))
+                                 (runner.state_min + runner.state_max) / 2, self._task or 'warm up')
             infer_s = time.monotonic() - t
         if chunk.ndim != 2 or chunk.shape[1] != len(JOINTS):
             raise RuntimeError(f'ポリシーの出力が J1..J4 ではありません: {chunk.shape}')
@@ -133,6 +138,8 @@ class PolicyNode(Node):
         self.create_subscription(TwistStamped, g('twist_topic'), self._on_twist, 10)
         self.create_subscription(Bool, g('home_topic'), self._on_home, 10)
         self.create_subscription(WrenchStamped, g('force_topic'), self._on_force, 10)
+        self.create_subscription(String, g('task_topic'), lambda m: self.set_task(m.data), latched)
+        self.add_on_set_parameters_callback(self._on_params)
         self.create_service(Trigger, '~/start', lambda rq, rs: self._reply(rs, *self.start()))
         self.create_service(Trigger, '~/stop', lambda rq, rs: self._reply(rs, *self.stop()))
         self.create_service(Trigger, '~/toggle', lambda rq, rs: self._reply(
@@ -144,7 +151,7 @@ class PolicyNode(Node):
         self._set_status('stopped')
         self.get_logger().info(
             f'準備完了 (推論 {infer_s * 1000:.0f} ms, チャンク {horizon:.2f} s, 出力 {out}). '
-            f'タスク: "{g("single_task")}"')
+            f'タスク: "{self._task}" (差し替え: {g("task_topic")})')
 
     # ── 入力 ────────────────────────────────────────────────────────────
     def _now(self) -> float:
@@ -175,6 +182,23 @@ class PolicyNode(Node):
     def _on_force(self, msg: WrenchStamped):
         self._force_time = self._now()
 
+    # ── タスク文 ────────────────────────────────────────────────────────
+    def _on_params(self, params):
+        for prm in params:
+            if prm.name == 'single_task':
+                self.set_task(str(prm.value))
+        return SetParametersResult(successful=True)
+
+    def set_task(self, text: str):
+        """指示文を差し替え、今のチャンクと推論中の結果を捨てて推論し直させる."""
+        if text == self._task:
+            return
+        with self._lock:
+            self._task = text
+            self._player.clear()
+            self._epoch += 1
+        self.get_logger().info(f'タスク: "{text}"')
+
     # ── 開始 / 停止 ─────────────────────────────────────────────────────
     @staticmethod
     def _reply(rs, ok: bool, text: str):
@@ -184,6 +208,8 @@ class PolicyNode(Node):
     def start(self):
         if self._active:
             return True, 'すでに動作中です'
+        if not self._task:
+            return False, '開始できません: タスク文がありません (single_task か task_topic で与える)'
         why = self._missing_input(self._now())
         if why:
             return False, f'開始できません: {why}'
@@ -301,7 +327,7 @@ class PolicyNode(Node):
         if not self._active or self._reason is not None:
             return False
         with self._lock:
-            t_prev, epoch = self._player.start, self._epoch
+            t_prev, epoch, task = self._player.start, self._epoch, self._task
             if self._image is None or not self._states:
                 return False
             t_img, jpeg = self._image
@@ -314,7 +340,7 @@ class PolicyNode(Node):
             self.get_logger().warn('画像をデコードできません', throttle_duration_sec=2.0)
             return False
         t = time.monotonic()
-        chunk = self._runner.infer(rgb, state, self.get_parameter('single_task').value)
+        chunk = self._runner.infer(rgb, state, task)
         self._infer_ms.append((time.monotonic() - t) * 1000)
         if not np.all(np.isfinite(chunk)):
             raise RuntimeError('ポリシーの出力に NaN / inf があります')

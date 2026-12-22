@@ -34,6 +34,7 @@ setup(
             'scara_bag_recorder = my_scara_force_control_calculator.bag_recorder_node:main',
             'scara_rosbag_to_lerobot = my_scara_force_control_calculator.rosbag_to_lerobot:main',
             'scara_policy = my_scara_force_control_calculator.policy_node:main',
+            'scara_sequencer = my_scara_force_control_calculator.sequencer_node:main',
         ],
     },
 )

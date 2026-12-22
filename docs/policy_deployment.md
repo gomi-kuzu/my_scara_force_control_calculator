@@ -36,7 +36,10 @@ ros2 launch my_scara_force_control_calculator scara_policy.launch.py \
 | 引数 | 既定 | 意味 |
 |---|---|---|
 | `policy_path` | (必須) | チェックポイントの `pretrained_model` |
-| `single_task` | `Press the key 5 on the sampler` | タスク文。動作中も `ros2 param set /scara_policy single_task "..."` で変えられる |
+| `single_task` | (空) | タスク文。動作中も `ros2 param set /scara_policy single_task "..."` で変えられる |
+| `use_sequencer` | `false` | `true`: `scara_sequencer` が曲の順に指示文を出す (5 章) |
+| `sequencer_mode` | `manual` | `manual`: START で次の音へ / `auto`: 打鍵を検出して次の音へ |
+| `keys_config` | `config/sampler_keys.yaml` | キーの位置と曲。dataset の変換に使ったものと同じにする |
 | `device` | `cuda:0` | 推論に使う GPU |
 | `dry_run` | `false` | `true`: 予測を `/scara_policy/dry_run_reference` に出すだけで、ロボットは動かさない |
 | `with_robot` | `true` | `false`: `scara_policy` だけ起動する |
@@ -99,3 +102,31 @@ FSR は水平方向の力だけを、センサ面を押す向きに測る。そ�
 1. **mock**: `use_mock:=true force_source:=gamepad`。L1 の疑似外力で、ポリシーの動作中も手先が逃げることを RViz で見る (カメラは実物をつなぐ)。
 2. **実機で dry_run**: `dry_run:=true`。ゲームパッドでデモと同じ操作をしながら、`/scara_policy/dry_run_reference` と `/scara_cartesian_controller/reference_joint_states` を plotjuggler で見比べる。
 3. **実機**: サンプラーを外した状態で動かし、L2 を離して止まること、手先を押して逃げることを確かめてから、サンプラーを置く。
+
+## 5. 曲を弾く (次に押すキーの指示)
+
+1 つのタスク文で曲全体を学習すると、同じキーの前で見える景色が同じなのに次のキーが場面ごとに違うため、
+順番どおりに弾けない。そこで、[`--task-mode next_key`](dataset_conversion.md) で作った dataset
+(タスク文 = `Press the "2" key.` のような次に押すキー) で学習し、デプロイ時は `scara_sequencer` が
+曲の順に指示文を出す。曲の順番を覚えるのはシーケンサーで、ポリシーは「言われたキーを押す」だけを担う。
+
+```bash
+ros2 launch my_scara_force_control_calculator scara_policy.launch.py \
+  policy_path:=.../pretrained_model use_sequencer:=true sequencer_mode:=manual
+```
+
+```
+scara_sequencer ─/scara/policy_task (String, latched)─▶ scara_policy: 指示文を差し替え、今のチャンクを捨てて推論し直す
+      ▲
+      └─ /scara_cartesian_controller/reference_joint_states から打鍵を検出 (変換と同じ strokes.py)
+```
+
+| mode | 次の音へ進むとき |
+|---|---|
+| `manual` | 人が音と動きを確かめて START を押したとき。打鍵の検出はログに出すだけ |
+| `auto` | ポリシーの動作中に、指示どおりのキーの打鍵を検出したとき。違うキーなら進めない (同じ指示のままなので押し直す) |
+
+- まず `manual` で試す。「次に押すキーさえ正しく与えれば押せるか」を、自動の判定と切り離して確かめられる。ログの「打鍵: ...」が人の判断と合っていれば、`auto` に進む。
+- ゲームパッド: START 次の音 / L3 1 音戻す / R3 曲の最初へ (サービス `/scara_sequencer/next`, `prev`, `reset`)。今の指示は `/scara_sequencer/status` とログに出る。
+- 最後の音を終えるとポリシーを止める。もう一度 R1 で開始すると曲の最初から。
+- 指示文が変わると、ポリシーは前の指示のチャンクを捨てて推論し直す。推論の間 (数百 ms) はその場で止まる。

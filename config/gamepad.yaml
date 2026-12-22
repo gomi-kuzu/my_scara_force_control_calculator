@@ -41,3 +41,8 @@ scara_joy_teleop:
     # 学習済みポリシーの開始 / 停止 (scara_policy。動くのは L2 を押している間だけ。-1 で無効)
     policy_node: /scara_policy
     button_policy_toggle: 10  # R1
+    # 指示文の切り替え (scara_sequencer。manual モードで人が切り替える。-1 で無効)
+    sequencer_node: /scara_sequencer
+    button_seq_next: 6        # START: 次の音へ
+    button_seq_prev: 7        # L3 (左スティック押し込み): 1 音戻す
+    button_seq_reset: 8       # R3 (右スティック押し込み): 曲の最初へ

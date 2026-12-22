@@ -44,7 +44,30 @@ ros2 run my_scara_force_control_calculator scara_rosbag_to_lerobot --session-dir
 - 出力先は `~/lerobot_datasets/<repo-id>` (`--root` で変更)。既にあれば止まるので、作り直すときは消してから実行する。
 - 複数セッションをまとめるときは `--session-dir` に並べる。
 - タスク文は `episode.yaml` の `single_task`。`--task "..."` で全エピソードを上書きできる。
+- `--task-mode next_key` にすると、フレームごとに「次に押すキー」の文になる (下の節)。
 - 動画のエンコードに時間がかかる (目安: 4 万フレームで約 10 分)。
+
+## 3.1 次に押すキーをタスク文にする (`--task-mode next_key`)
+
+曲を弾くタスクでは、同じキーの前で見える景色がほぼ同じなのに、次に押すキーが場面ごとに違う
+(例: レの後はド・ミ・レのどれもある)。今の画像と関節角だけでは次のキーが決まらないので、
+「次に押すキー」をタスク文で与える。デプロイ時は `scara_sequencer` が曲の順に同じ文を出す
+([policy_deployment.md](policy_deployment.md) の 5 章)。
+
+```bash
+# 打鍵の検出結果と、キーごとのフレーム数を確かめる
+ros2 run my_scara_force_control_calculator scara_rosbag_to_lerobot --session-dir $S --mode analyze \
+    --task-mode next_key
+ros2 run my_scara_force_control_calculator scara_rosbag_to_lerobot --session-dir $S --mode convert \
+    --task-mode next_key --repo-id local/scara_sampler_v1_nextkey
+```
+
+- **打鍵の検出**: 参照関節角 (action と同じトピック) から手先の前後位置 x を求め、3 mm 以上前に出て、最も前の位置から 3 mm 戻った時点を 1 打とする。FSR は柔らかいキーの打鍵をほとんど拾えないので使わない。
+- **キーの判定**: 打鍵の頂点での手先の y と J4 を、[config/sampler_keys.yaml](../config/sampler_keys.yaml) のキーの位置と比べる (縦置きのサンプラーは、段を J4 のチルトで選ぶ)。
+- **ラベル**: フレームの文は「そのフレームより後に検出が成立する最初の打鍵のキー」。シーケンサーも検出が成立した瞬間に次の文に切り替えるので、切り替わりのタイミングが学習時と一致する。操作者が実際に次に押したキーを使うので、押し直し (同じキーの連続) もそのまま入る。
+- 最後の打鍵より後のフレーム (基本姿勢に戻る動き) は使わない。キーを判定できない打鍵があるエピソードは skip する。
+- 検出とキーの判定は [strokes.py](../my_scara_force_control_calculator/strokes.py) の同じ関数を、変換とシーケンサーの両方が使う。キーの位置や閾値を変えたら、dataset を作り直す。
+- 各エピソードの打鍵 (時刻・位置・キー) は `provenance/conversion.json` の `strokes`、使ったキーの定義は `meta/info.json` の `x_scara.next_key` に残る。
 
 ## 4. タイミングの可視化 (`--plot`)
 

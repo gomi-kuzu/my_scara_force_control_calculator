@@ -279,3 +279,35 @@ def test_policy_output_is_clipped_to_training_range(policy):
     policy.start()
     out = _run(policy)
     assert np.allclose(out[-1].position, HOME + 0.3 + math.radians(2.0))
+
+
+def test_task_change_discards_chunk_and_replans_with_new_task(policy):
+    seen = []
+    orig = policy._runner.infer
+    policy._runner.infer = lambda rgb, state, task: (seen.append(task), orig(rgb, state, task))[1]
+    _feed(policy)
+    policy.start()
+    assert _run(policy)
+    policy._infer_once()
+    assert seen and seen[-1] == 'test'
+    policy.set_task('Press the "2" key.')
+    assert policy._player.start is None              # 前の指示のチャンクは捨てる
+    assert policy._infer_once()                      # replan_interval を待たずに推論する
+    assert seen[-1] == 'Press the "2" key.'
+    policy.set_task('Press the "2" key.')            # 同じ文なら何もしない
+    assert policy._player.start is not None
+    policy.set_parameters([Parameter('single_task', value='Press the "5" key.')])
+    assert policy._task == 'Press the "5" key.' and policy._player.start is None
+
+
+def test_policy_needs_a_task_to_start(ctx):
+    pytest.importorskip('cv2')
+    from my_scara_force_control_calculator.policy_node import PolicyNode
+    node = PolicyNode(runner=FakeRunner(), context=ctx)
+    node._pub.publish = lambda m: None
+    _feed(node)
+    ok, why = node.start()
+    assert not ok and 'タスク文' in why
+    node.set_task('Press the "2" key.')
+    assert node.start()[0]
+    node.destroy_node()
