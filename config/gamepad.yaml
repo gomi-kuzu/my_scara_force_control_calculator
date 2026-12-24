@@ -8,6 +8,9 @@ scara_joy_teleop:
     # デッドマン (押している間だけ動く)。L2 は軸として届く。使わない方は -1
     button_deadman: -1      # ボタンで指定する場合 (L1 = 9)
     axis_deadman: 4         # L2
+    # L2 の保持 (1 回押すと ON、もう一度で OFF) は launch 引数 deadman_latch:=true で有効にする。
+    # 保持はゲームパッドの途絶 (joy_timeout) と、ポリシーの停止 (下の設定) でも解除する
+    latch_release_on_policy_stop: true
     trigger_threshold: 0.5  # トリガーをこの割合以上押したら「押している」
     button_up: 11           # 十字キー 上 -> +X
     button_down: 12         # 十字キー 下 -> -X

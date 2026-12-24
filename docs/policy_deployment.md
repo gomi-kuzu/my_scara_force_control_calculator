@@ -16,6 +16,7 @@ FSR ─────────────────────────�
 - コントローラは $`x_\text{ref}`$ を参照へ、速度の上限 (`reference_max_*`) を付けて近づける。1 N を超える力を受けている間は、力に逆らう向きには進めない (収集時の操作と同じ規則)。
 - 推論は別スレッドで 0.5 s ごとに行い、アクションチャンク (50 個 = 1.67 s) を 50 Hz に補間して出す。チャンクは画像の撮影時刻を起点に再生するので、推論時間の分は読み飛ばされる。新しいチャンクへは 0.2 s かけて切り替える。
 - デッドマン (L2) は `scara_policy` だけでなくコントローラも直接見る。通信が悪くても、離せばすぐ止まる。
+- `deadman_latch:=true` のときは、L2 を 1 回押すと保持する (ゲームパッドを置いてギターなどを弾けるように)。保持は次のときに解除される: もう一度 L2 を押す / ゲームパッドの入力が 0.5 s 途絶える (`joy_timeout`) / ポリシーが止まる (曲の終わり、R1、エラー。`latch_release_on_policy_stop`)。保持中は離しても止まらないので、すぐ L2 に手が届く所にゲームパッドを置く。アドミッタンスは保持中も効いているので、手先を押せば逃げる
 - 指令の優先順位は 基本姿勢への復帰 > 手動の速度指令 > ポリシー。
 
 ## 2. 起動
@@ -43,6 +44,7 @@ ros2 launch my_scara_force_control_calculator scara_policy.launch.py \
 | `device` | `cuda:0` | 推論に使う GPU |
 | `dry_run` | `false` | `true`: 予測を `/scara_policy/dry_run_reference` に出すだけで、ロボットは動かさない |
 | `with_robot` | `true` | `false`: `scara_policy` だけ起動する |
+| `deadman_latch` | `false` | `true`: L2 を 1 回押すとデッドマンを保持し、もう一度押すと解除 (手を離して演奏するとき用) |
 
 そのほかの設定は [config/policy.yaml](../config/policy.yaml)。
 

@@ -63,6 +63,7 @@ def generate_launch_description():
         'use_mock': 'false', 'force_source': 'fsr', 'use_camera': 'true',
         'stretch_per_joint': '[10,10,10,12]', 'max_velocity_deg_s': '30.0',
         'port': '/dev/ttyICS', 'fsr_port': '/dev/ttyACM0', 'use_rviz': 'true',
+        'deadman_latch': 'false',
     }
     args += [DeclareLaunchArgument(k, default_value=v, description='scara_gamepad.launch.py の引数')
              for k, v in robot.items()]

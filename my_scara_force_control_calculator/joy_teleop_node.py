@@ -3,6 +3,8 @@
 既定の割り当て (joy パッケージの game_controller_node の標準配置。
 joy_node と違い、コントローラの機種によらず同じ番号になる):
     L2 (押している間だけ有効) : デッドマン
+         deadman_latch:=true のときは 1 回押すと ON のまま保持し、もう一度押すと OFF
+         (楽器を持って演奏するとき用)。保持はゲームパッドの途絶とポリシーの停止でも解除する
     十字キー 上/下            : +X / -X (ベース座標)
     十字キー 左/右            : +Y / -Y
     左スティック 左右          : パン (手先 yaw)
@@ -48,6 +50,8 @@ class JoyTeleopNode(Node):
         p('button_deadman', -1)       # ボタンで指定する場合 (L1 = 9)
         p('axis_deadman', 4)          # 軸で指定する場合 (L2 = 4)
         p('trigger_threshold', 0.5)   # トリガーをこの割合以上押したら「押している」
+        p('deadman_latch', False)     # true: L2 を 1 回押すと保持、もう一度押すと解除
+        p('latch_release_on_policy_stop', True)  # 保持中にポリシーが止まったら (曲の終わりなど) 解除
         p('button_up', 11)
         p('button_down', 12)
         p('button_left', 13)
@@ -93,7 +97,8 @@ class JoyTeleopNode(Node):
             'button_right', 'button_home', 'axis_pan', 'axis_tilt', 'pan_sign', 'tilt_sign', 'stick_deadzone',
             'linear_speed', 'pan_speed', 'tilt_speed', 'base_frame', 'fake_force_enabled',
             'axis_fake_force', 'trigger_released', 'trigger_pressed', 'fake_force_max',
-            'fake_force_direction', 'fake_force_frame', 'joy_timeout')}
+            'fake_force_direction', 'fake_force_frame', 'joy_timeout', 'deadman_latch',
+            'latch_release_on_policy_stop')}
         self._joy = None
         self._joy_time = None
         self._was_enabled = False
@@ -123,6 +128,15 @@ class JoyTeleopNode(Node):
             if idx >= 0:
                 self._rec_buttons[idx] = self.create_client(Trigger, f'{seq}/{srv}')
         self._rec_prev = {i: False for i in self._rec_buttons}
+        self._dm_latched = False     # deadman_latch: 保持中か
+        self._dm_raw_prev = False    # 直前の L2 の生の状態 (押した瞬間の検出用)
+        self._policy_status = None
+        if self._cfg['deadman_latch'] and self._cfg['latch_release_on_policy_stop']:
+            from rclpy.qos import DurabilityPolicy, QoSProfile
+            from std_msgs.msg import String
+            self.create_subscription(
+                String, f"{g('policy_node').rstrip('/')}/status", self._on_policy_status,
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self._recording = None
         if self._rec_buttons:
             from rclpy.qos import DurabilityPolicy, QoSProfile
@@ -138,6 +152,8 @@ class JoyTeleopNode(Node):
             return ' / '.join(([f'ボタン {button}'] if button >= 0 else [])
                               + ([f'軸 {axis}'] if axis >= 0 else [])) or '未設定'
         deadman = which(c['button_deadman'], c['axis_deadman']) if c['require_deadman'] else 'なし'
+        if c['require_deadman'] and c['deadman_latch']:
+            deadman += ' (保持式: 1 回押すと ON、もう一度で OFF)'
         fake = (f'{which(c["button_fake_force"], c["axis_fake_force"])}, '
                 f'最大 {c["fake_force_max"]} N' if c['fake_force_enabled'] else '無効')
         self.get_logger().info(
@@ -176,10 +192,35 @@ class JoyTeleopNode(Node):
             return 0.0
         return (abs(value) - dz) / (1.0 - dz) * (1.0 if value > 0 else -1.0)
 
-    def _deadman(self, msg: Joy) -> bool:
+    def _deadman_raw(self, msg: Joy) -> bool:
         c = self._cfg
-        return (not c['require_deadman'] or self._button(msg, c['button_deadman'])
+        return (self._button(msg, c['button_deadman'])
                 or self._trigger(msg, c['axis_deadman']) >= c['trigger_threshold'])
+
+    def _deadman(self, msg: Joy) -> bool:
+        if not self._cfg['require_deadman']:
+            return True
+        raw = self._deadman_raw(msg)
+        if not self._cfg['deadman_latch']:
+            return raw
+        if raw and not self._dm_raw_prev:       # 押した瞬間に保持 / 解除を切り替える
+            self._set_latch(not self._dm_latched, 'L2')
+        self._dm_raw_prev = raw
+        return self._dm_latched
+
+    def _set_latch(self, on: bool, why: str):
+        if on == self._dm_latched:
+            return
+        self._dm_latched = on
+        if on:
+            self.get_logger().warn(f'デッドマンを保持しました ({why})。もう一度 L2 で解除')
+        else:
+            self.get_logger().info(f'デッドマンの保持を解除しました ({why})')
+
+    def _on_policy_status(self, msg):
+        was, self._policy_status = self._policy_status, msg.data
+        if msg.data == 'stopped' and was not in (None, 'stopped'):
+            self._set_latch(False, 'ポリシーが停止')
 
     def _inputs(self, msg: Joy) -> dict:
         """操作入力の生の値 (ラッチ前). キー: up/down/left/right/pan/tilt/home."""
@@ -263,6 +304,8 @@ class JoyTeleopNode(Node):
             self._record_buttons(self._joy)
         else:
             self._was_enabled = False   # 途絶したら次の入力でもう一度中立を確認する
+            self._set_latch(False, 'ゲームパッドの入力が途絶')
+            self._dm_raw_prev = False
         tw = TwistStamped()
         tw.header.stamp = stamp
         tw.header.frame_id = self._cfg['base_frame']

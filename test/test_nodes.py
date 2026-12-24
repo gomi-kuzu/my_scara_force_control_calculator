@@ -305,3 +305,53 @@ def test_small_force_offset_does_not_block_command(ctx, urdf_path):
         assert node._x_ref[0] - x0[0] > 0.015
     finally:
         node.destroy_node()
+
+
+def test_joy_deadman_latch(ctx):
+    from rclpy.parameter import Parameter
+    from std_msgs.msg import String
+    node = JoyTeleopNode(context=ctx, parameter_overrides=[Parameter('deadman_latch', value=True)])
+    try:
+        joy = Joy(axes=[0.0] * 6, buttons=[0] * 15)
+        assert not node._deadman(joy)
+        joy.axes[4] = 1.0                    # L2 を押す -> 保持
+        assert node._deadman(joy)
+        joy.axes[4] = 0.0                    # 離しても保持のまま
+        node.compute(joy)
+        assert node._dm_latched and node._was_enabled
+        joy.buttons[11] = 1                  # 保持中も十字キーが効く
+        vx = node.compute(joy)[0]
+        assert vx == pytest.approx(0.02)
+        joy.buttons[11] = 0
+        joy.axes[4] = 1.0                    # もう一度押す -> 解除
+        assert not node._deadman(joy)
+        joy.axes[4] = 0.0
+        assert not node._deadman(joy)
+
+        joy.axes[4] = 1.0                    # 保持し直して、ポリシーの停止で解除
+        node._deadman(joy)
+        joy.axes[4] = 0.0
+        node._on_policy_status(String(data='running'))
+        assert node._deadman(joy)
+        node._on_policy_status(String(data='stopped'))
+        assert not node._deadman(joy)
+
+        joy.axes[4] = 1.0                    # ゲームパッドの途絶で解除
+        node._deadman(joy)
+        node._joy = None
+        node._loop()
+        assert not node._dm_latched
+    finally:
+        node.destroy_node()
+
+
+def test_joy_deadman_hold_mode_is_unchanged(ctx):
+    node = JoyTeleopNode(context=ctx)
+    try:
+        joy = Joy(axes=[0.0] * 6, buttons=[0] * 15)
+        joy.axes[4] = 1.0
+        assert node._deadman(joy)
+        joy.axes[4] = 0.0
+        assert not node._deadman(joy)        # 既定は押している間だけ
+    finally:
+        node.destroy_node()
