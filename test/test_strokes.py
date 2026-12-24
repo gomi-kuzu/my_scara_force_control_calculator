@@ -111,11 +111,13 @@ def ctx():
     rclpy.shutdown(context=context)
 
 
-def _sequencer(ctx, urdf_path, mode):
+def _sequencer(ctx, urdf_path, mode, **extra):
     from my_scara_force_control_calculator.sequencer_node import SequencerNode
     node = SequencerNode(context=ctx, parameter_overrides=[
         Parameter('keys_config', value=os.path.abspath(CONFIG)),
-        Parameter('urdf_path', value=urdf_path), Parameter('mode', value=mode)])
+        Parameter('urdf_path', value=urdf_path), Parameter('mode', value=mode),
+        Parameter('midi_port', value='no-such-midi-port-for-test')]
+        + [Parameter(k, value=v) for k, v in extra.items()])
     node.tasks = []
     node._task_pub.publish = lambda m: node.tasks.append(m.data)
     return node
@@ -153,4 +155,61 @@ def test_auto_sequencer_advances_only_on_expected_key_while_running(ctx, urdf_pa
     _feed(node, [t + 100 for t in ts], qs)
     # ミ (正解) -> ド (違う: 進まない) -> レ (正解) -> レ (次はドなので進まない)
     assert node.index == 2 and node.tasks[-1] == 'Press the "." key.'
+    node.destroy_node()
+
+
+def test_config_midi_notes_match_the_song(km):
+    notes = [next(k.midi_note for k in km.keys if k.label == lab) for lab in km.melody_labels()]
+    assert notes == [61, 59, 57, 59, 61, 61, 61, 59, 59, 59, 61, 64, 64]
+    assert km.label_of_midi(57) == '.' and km.label_of_midi(60) is None
+
+
+class _Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_midi_sequencer_immediate(ctx, urdf_path):
+    node = _sequencer(ctx, urdf_path, 'midi', midi_switch='immediate')
+    node.on_midi_note(61)
+    assert node.index == 0                           # ポリシー停止中は数えない
+    node._on_policy_status(String(data='running'))
+    node.on_midi_note(61)                            # ミ: 正解
+    node.on_midi_note(61)                            # 次はレなので進まない
+    node.on_midi_note(60)                            # キーにない音
+    node.on_midi_note(59)                            # レ: 正解
+    assert node.index == 2 and node.tasks[-1] == 'Press the "." key.'
+    node.destroy_node()
+
+
+def test_midi_sequencer_waits_for_retract(ctx, urdf_path, kin):
+    node = _sequencer(ctx, urdf_path, 'midi')
+    clock = node._now = _Clock()
+    node._on_policy_status(String(data='running'))
+    ts, qs = _trajectory(kin, [(16, 12)])
+    peak = int(np.argmax([kin.fk(q)[0] for q in qs]))
+    _feed(node, ts[:peak + 1], qs[:peak + 1])        # 突いた所で音が鳴る
+    node.on_midi_note(61)
+    assert node.index == 0                           # 戻り始めるまで待つ
+    _feed(node, ts[peak + 1:], qs[peak + 1:])         # 戻り始め = 打鍵の検出
+    assert node.index == 1
+
+    # 打鍵が音より先に検出された場合は、音が来た時点で進む
+    ts, qs = _trajectory(kin, [(-10, -10)])
+    _feed(node, [t + 100 for t in ts], qs)
+    clock.t += 0.3
+    node.on_midi_note(59)
+    assert node.index == 2
+
+    # 鳴らなかった打鍵 (押し損ね) では進まない。古い打鍵は音と結び付けない
+    _feed(node, [t + 200 for t in ts], qs)
+    clock.t += 5.0
+    node.on_midi_note(57)
+    assert node.index == 2 and node._pending is not None
+    clock.t += 1.5                                   # 打鍵が検出されないまま時間切れ
+    node._tick()
+    assert node.index == 3
     node.destroy_node()

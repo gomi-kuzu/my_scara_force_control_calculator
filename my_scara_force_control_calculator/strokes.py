@@ -38,6 +38,7 @@ class Key:
     note: str               # 音名 (メロディの台本用)
     y_mm: float
     j4_deg: float
+    midi_note: Optional[int] = None   # サンプラーがこのキーで出す MIDI ノート番号 (シーケンサーの midi モード)
 
 
 @dataclass
@@ -64,7 +65,8 @@ class KeyMap:
         det = d.get('detector', {})
         tol = d.get('tolerance', {})
         return cls(
-            keys=[Key(str(k['label']), str(k['note']), float(k['y_mm']), float(k['j4_deg']))
+            keys=[Key(str(k['label']), str(k['note']), float(k['y_mm']), float(k['j4_deg']),
+                      None if k.get('midi_note') is None else int(k['midi_note']))
                   for k in d['keys']],
             melody=[str(n) for n in d['melody']],
             task_template=d.get('task_template', cls.task_template),
@@ -87,6 +89,12 @@ class KeyMap:
 
     def melody_labels(self) -> List[str]:
         return [self._by_note[n].label for n in self.melody]
+
+    def label_of_midi(self, note: int) -> Optional[str]:
+        for k in self.keys:
+            if k.midi_note is not None and k.midi_note == note:
+                return k.label
+        return None
 
     def note_of(self, label: Optional[str]) -> str:
         for k in self.keys:

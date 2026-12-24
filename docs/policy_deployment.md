@@ -125,8 +125,36 @@ scara_sequencer ─/scara/policy_task (String, latched)─▶ scara_policy: 指�
 |---|---|
 | `manual` | 人が音と動きを確かめて START を押したとき。打鍵の検出はログに出すだけ |
 | `auto` | ポリシーの動作中に、指示どおりのキーの打鍵を検出したとき。違うキーなら進めない (同じ指示のままなので押し直す) |
+| `midi` | ポリシーの動作中に、サンプラーの MIDI で指示どおりの音が鳴ったとき。違う音や、鳴らなかった打鍵 (押し損ね) では進めない |
 
 - まず `manual` で試す。「次に押すキーさえ正しく与えれば押せるか」を、自動の判定と切り離して確かめられる。ログの「打鍵: ...」が人の判断と合っていれば、`auto` に進む。
 - ゲームパッド: START 次の音 / L3 1 音戻す / R3 曲の最初へ (サービス `/scara_sequencer/next`, `prev`, `reset`)。今の指示は `/scara_sequencer/status` とログに出る。
 - 最後の音を終えるとポリシーを止める。もう一度 R1 で開始すると曲の最初から。
 - 指示文が変わると、ポリシーは前の指示のチャンクを捨てて推論し直す。推論の間 (数百 ms) はその場で止まる。
+
+### 5.1 MIDI で自動で進める (`sequencer_mode:=midi`)
+
+サンプラー (EP-1320) を USB でつなぐと、叩いたキーの MIDI ノート (note_on) が届く。
+キーとノートの対応は [config/sampler_keys.yaml](../config/sampler_keys.yaml) の `midi_note`
+(ド "." 57 / レ "intra" 59 / ミ "2" 61 / ソ "5" 64。曲は 61 59 57 59 61 61 61 59 59 59 61 64 64)。
+打鍵の検出 (`auto`) と違い「実際に鳴ったか」で判定するので、ストロークが浅くて鳴らなかった打鍵では進まない。
+
+```bash
+pip install mido python-rtmidi      # leros_jazzy に入っていなければ
+ros2 launch my_scara_force_control_calculator scara_policy.launch.py \
+  policy_path:=.../pretrained_model use_sequencer:=true sequencer_mode:=midi
+```
+
+| パラメータ (scara_sequencer) | 既定値 | 意味 |
+|---|---|---|
+| `midi_port` | `EP-1320,Teenage` | 名前にどれかを含む入力ポートを使う。見つからなければ 2 秒ごとに探す (抜き挿しにも追従) |
+| `midi_channel` | `-1` | 1〜16 で絞る。-1 は全チャンネル |
+| `midi_switch` | `on_retract` | `on_retract`: 正しい音が鳴った後、腕が戻り始めた時点 (打鍵の検出) で切り替える / `immediate`: 鳴った時点 |
+| `midi_retract_timeout_s` | `1.0` | `on_retract` で、打鍵の検出が来なくてもこの時間で切り替える |
+| `midi_stroke_window_s` | `0.6` | 打鍵の検出が音より先に来たとき、この時間以内の音ならすぐ切り替える |
+| `count_only_when_running` | `true` | `false` にするとポリシーが止まっていても数える (手で叩いて動作を試すとき) |
+| `note_topic` | `/scara/sampler/note_on` | 鳴ったノートを `std_msgs/Int32` で出す (記録や成功率の集計に使える) |
+
+- `on_retract` が既定なのは、学習データの指示文が「腕が戻り始めた時点」で切り替わっているから。音は突いた瞬間に鳴るので、`immediate` だと学習時より 0.3 s ほど早く次の指示になる。
+- START / L3 / R3 での手動の進め・戻しは midi モードでも使える。数え間違えたら手で合わせる。
+- 動作確認: `ros2 run my_scara_force_control_calculator scara_sequencer --ros-args -p mode:=midi -p count_only_when_running:=false` を起動して手でキーを叩くと、ログの指示が曲の順に進む。

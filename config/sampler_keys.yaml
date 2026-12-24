@@ -7,13 +7,14 @@ task_template: 'Press the "{label}" key.'
 
 # キーの位置 = ストロークの頂点での手先の y [mm] と J4 [deg]。
 # session_20261220_173852 の成功 34 エピソード (472 打) の中央値
+# midi_note: そのキーを叩いたときにサンプラーが出す MIDI ノート番号 (scara_sequencer の midi モード)
 keys:
-  - {label: ".",     note: ド, y_mm: 33.9,  j4_deg: -10.4}
-  - {label: "intra", note: レ, y_mm: -10.6, j4_deg: -9.9}
-  - {label: "2",     note: ミ, y_mm: 16.2,  j4_deg: 11.8}
-  - {label: "5",     note: ソ, y_mm: 13.5,  j4_deg: 27.7}   # J4 の上限 (28.7 - マージン 1) ぎりぎり
+  - {label: ".",     note: ド, y_mm: 33.9,  j4_deg: -10.4, midi_note: 57}
+  - {label: "intra", note: レ, y_mm: -10.6, j4_deg: -9.9,  midi_note: 59}
+  - {label: "2",     note: ミ, y_mm: 16.2,  j4_deg: 11.8,  midi_note: 61}
+  - {label: "5",     note: ソ, y_mm: 13.5,  j4_deg: 27.7,  midi_note: 64}   # J4 の上限 (28.7 - マージン 1) ぎりぎり
 
-melody: [ミ, レ, ド, レ, ミ, ミ, ミ, レ, レ, レ, ミ, ソ, ソ]
+melody: [ミ, レ, ド, レ, ミ, ミ, ミ, レ, レ, レ, ミ, ソ, ソ]   # MIDI: 61 59 57 59 61 61 61 59 59 59 61 64 64
 
 # キーの判定: 最も近いキーを選び、(dy / y_mm, dJ4 / j4_deg) の距離が max_distance を超えたら「判定不能」
 tolerance: {y_mm: 20.0, j4_deg: 8.0, max_distance: 1.2}

@@ -17,7 +17,7 @@ fsr_force_sensor (Arduino + FSR) ──────/scara/tool_force────
 | `fsr_force_sensor` | Arduino UNO の AD 値 → 力 [N] (`WrenchStamped`, tool0 座標) |
 | `scara_bag_recorder` | 学習データの記録 (1 エピソード = 1 MCAP bag + メタデータ) |
 | `scara_policy` | 学習済みポリシー (SmolVLA) の推論 → 参照関節角。アドミッタンスは効いたまま |
-| `scara_sequencer` | 曲の順に「次に押すキー」の指示文をポリシーへ出す (手動 / 打鍵の検出で自動) |
+| `scara_sequencer` | 曲の順に「次に押すキー」の指示文をポリシーへ出す (手動 / 打鍵の検出で自動 / サンプラーの MIDI で自動) |
 
 ## 操作 (PlayStation 配置, 左手)
 

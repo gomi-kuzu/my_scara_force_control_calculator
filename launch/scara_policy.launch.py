@@ -12,6 +12,7 @@
     # 指示文を「次に押すキー」で切り替える (--task-mode next_key で作った dataset で学習したモデル)
     ... use_sequencer:=true sequencer_mode:=manual   # START で次の音へ (人が判断)
     ... use_sequencer:=true sequencer_mode:=auto     # 打鍵を検出して自動で次の音へ
+    ... use_sequencer:=true sequencer_mode:=midi     # サンプラーの MIDI で鳴った音を確かめて次の音へ
 
 操作: L2 + SELECT で基本姿勢へ -> R1 で開始 -> L2 を押している間だけ動く -> R1 で停止
       シーケンサー: START 次の音 / L3 1 音戻す / R3 曲の最初へ
@@ -39,7 +40,12 @@ def generate_launch_description():
         DeclareLaunchArgument('use_sequencer', default_value='false',
                               description='true: scara_sequencer が曲の順に「次に押すキー」の指示文を出す'),
         DeclareLaunchArgument('sequencer_mode', default_value='manual',
-                              description='manual: START で次の音へ / auto: 打鍵を検出して次の音へ'),
+                              description='manual: START で次の音へ / auto: 打鍵を検出して次の音へ / '
+                                          'midi: サンプラーの MIDI で正しい音が鳴ったら次の音へ'),
+        DeclareLaunchArgument('midi_port', default_value='EP-1320,Teenage',
+                              description='midi モード: この文字列のどれかを名前に含む MIDI 入力ポートを使う'),
+        DeclareLaunchArgument('midi_switch', default_value='on_retract',
+                              description='midi モード: on_retract (腕が戻り始めたら切り替え) / immediate'),
         DeclareLaunchArgument('keys_config',
                               default_value=os.path.join(pkg_dir, 'config', 'sampler_keys.yaml'),
                               description='キーの位置と曲 (学習データの変換に使ったものと同じにする)'),
@@ -80,6 +86,8 @@ def generate_launch_description():
             name='scara_sequencer', output='screen',
             parameters=[{
                 'mode': ParameterValue(L('sequencer_mode'), value_type=str),
+                'midi_port': ParameterValue(L('midi_port'), value_type=str),
+                'midi_switch': ParameterValue(L('midi_switch'), value_type=str),
                 'keys_config': ParameterValue(L('keys_config'), value_type=str),
             }],
             condition=IfCondition(L('use_sequencer'))),
