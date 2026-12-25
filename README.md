@@ -85,6 +85,50 @@ ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py force_sour
 `/scara_cartesian_controller/reference_pose` (操作の目標), `.../command_pose` (実際の指令),
 `.../admittance_offset` (e), `.../force_base` (ベース座標の外力), `/fsr_force_sensor/raw` (AD 値)。
 
+## 演奏デモ (学習済みポリシーでサンプラーを弾く)
+
+ロボットまわりとゲームパッド・サンプラーはノート PC、推論 (GPU) だけをデスクトップで動かす。
+ポリシーは「次に押すキー」の指示文どおりにキーを押し、`scara_sequencer` がサンプラーの MIDI で
+正しい音が鳴ったのを確かめて、曲の順に指示文を進める。
+
+```
+ノート PC                                                              デスクトップ (GPU)
+  ロボット・FSR・手先カメラ・ゲームパッド (scara_gamepad.launch.py)
+     /scara/camera/..., /scara/joint_states ──────────────────────────▶ scara_policy
+     scara_cartesian_controller ◀── /scara/cmd_reference_joints ─────── (SmolVLA)
+  EP-1320 ─USB MIDI─▶ scara_sequencer ── /scara/policy_task ──────────▶   ▲
+                                         (Press the "2" key. など)         │
+  scara_joy_teleop ── R1 (開始 / 停止), L2 (デッドマン) ───────────────────┘
+```
+
+```bash
+export ROS_DOMAIN_ID=42      # 両方の PC で同じ値にする
+
+# ノート PC 1: ロボット・ゲームパッド (データ収集時と同じ設定にする)
+ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py \
+  force_source:=fsr use_camera:=true stretch_per_joint:="[10,10,10,12]" max_velocity_deg_s:=30.0 \
+  deadman_latch:=true
+# ノート PC 2: シーケンサー (サンプラーを USB でつないでおく)
+ros2 run my_scara_force_control_calculator scara_sequencer --ros-args -p mode:=midi
+
+# デスクトップ: ポリシーだけ
+ros2 launch my_scara_force_control_calculator scara_policy.launch.py \
+  policy_path:=.../pretrained_model with_robot:=false use_sequencer:=false
+```
+
+1. SELECT + L2 で基本姿勢に戻す。
+2. L2 を 1 回押す (`deadman_latch:=true` なので押しっぱなし扱いになる)。
+3. R1 でポリシーを開始する。ゲームパッドを置いて演奏に加わる。
+4. 最後の音が鳴るとポリシーが止まり、デッドマンの保持も解除される。R1 でもう一度開始すると曲の最初から。
+
+- 途中で止めるときは L2 をもう一度押す (保持を解除) か R1。ゲームパッドは手の届く所に置く。
+- 指示がずれたら START / L3 / R3 (次の音 / 1 音戻す / 曲の最初へ) で手で合わせる。
+- シーケンサーはどちらか一方の PC でだけ起動する (デスクトップは `use_sequencer:=false`)。2 つあると指示文が混ざる。
+- 両方の PC で同じコミットのこのパッケージをビルドしておく。時計合わせ (chrony) とネットワークの確認は
+  [docs/policy_deployment.md](docs/policy_deployment.md) の「ロボットと推論を別の PC で動かす」。
+- キーと MIDI ノートの対応・曲は [config/sampler_keys.yaml](config/sampler_keys.yaml)
+  (ミ "2" 61 / レ "intra" 59 / ド "." 57 / ソ "5" 64)。
+
 ## FSR (Arduino UNO)
 
 [firmware/fsr_reader](firmware/fsr_reader/fsr_reader.ino) を書き込む (115200 bps, 200 Hz)。

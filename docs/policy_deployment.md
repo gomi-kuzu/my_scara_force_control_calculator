@@ -58,14 +58,19 @@ export ROS_DOMAIN_ID=42      # 両方の PC で同じ値にする
 
 # ノート PC (GPU・lerobot・モデルは不要)
 ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py \
-  force_source:=fsr use_camera:=true stretch_per_joint:="[10,10,10,12]"
+  force_source:=fsr use_camera:=true stretch_per_joint:="[10,10,10,12]" max_velocity_deg_s:=30.0 \
+  deadman_latch:=true                       # 手を離して演奏するとき (L2 を 1 回押すと保持)
+# ノート PC: 曲を弾くとき (サンプラーを USB でつなぐ。5.1 節)
+ros2 run my_scara_force_control_calculator scara_sequencer --ros-args -p mode:=midi
 
 # デスクトップ
 ros2 launch my_scara_force_control_calculator scara_policy.launch.py with_robot:=false \
-  policy_path:=... single_task:="..."
+  policy_path:=... use_sequencer:=false     # 1 つのタスク文で動かすなら single_task:="..."
 ```
 
 - `scara_gamepad.launch.py` の `stretch_per_joint` の既定値は収集時と違うので、必ず指定する。
+- `deadman_latch` はゲームパッドのノード (ノート PC) の設定。デスクトップの launch に付けても効かない (`with_robot:=false` なので)。保持はポリシーの停止でも解除される (`/scara_policy/status` はネットワーク越しに届く)。
+- シーケンサーはどちらか一方の PC でだけ起動する。デスクトップでも起動すると (`use_sequencer:=true`) 指示文が混ざる。
 - 両方の PC で、同じコミットのこのパッケージを使う。
 - **時計を合わせる** (両方に chrony を入れ、`chronyc tracking` の `System time` が 10 ms 程度以下)。画像・関節角の時刻をデスクトップの時計と比べるため。ノート PC が 0.2 s 以上遅れていると開始できず、進んでいると古い画像を検出できない。
 - 同じ LAN につなぐ。ルーターのプライバシーセパレーター (AP isolation) は切る。wifi は 5 GHz 帯が無難。
