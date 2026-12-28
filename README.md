@@ -16,12 +16,14 @@ fsr_force_sensor (Arduino + FSR) ──────/scara/tool_force────
 | `scara_cartesian_controller` | 速度指令の積分 + アドミッタンス + 解析 IK → 関節指令 |
 | `fsr_force_sensor` | Arduino UNO の AD 値 → 力 [N] (`WrenchStamped`, tool0 座標) |
 | `scara_bag_recorder` | 学習データの記録 (1 エピソード = 1 MCAP bag + メタデータ) |
+| `scara_policy` | 学習済みポリシー (SmolVLA) の推論 → 参照関節角。アドミッタンスは効いたまま |
+| `scara_sequencer` | 曲の順に「次に押すキー」の指示文をポリシーへ出す (手動 / 打鍵の検出で自動 / サンプラーの MIDI で自動) |
 
 ## 操作 (PlayStation 配置, 左手)
 
 | 入力 | 動き |
 |---|---|
-| L2 (押している間) | デッドマン。離すと止まる |
+| L2 (押している間) | デッドマン。離すと止まる。`deadman_latch:=true` で起動すると、1 回押すと保持・もう一度押すと解除 |
 | 十字キー 上 / 下 | +X / −X (ベース座標) |
 | 十字キー 左 / 右 | +Y / −Y |
 | 左スティック 左右 | パン (手先 yaw) |
@@ -40,6 +42,8 @@ fsr_force_sensor (Arduino + FSR) ──────/scara/tool_force────
 | △ | 直前のエピソードを成功にする |
 | × | 直前のエピソードを失敗にする |
 | □ | FSR のゼロ点を取り直す (何も触れていないときに押す) |
+| R1 | 学習済みポリシーの開始 / 停止 (`scara_policy` を起動しているとき。動くのは L2 を押している間だけ) |
+| START / L3 / R3 | 指示を次の音へ / 1 音戻す / 曲の最初へ (`scara_sequencer` を起動しているとき) |
 
 ## アドミッタンス制御
 
@@ -81,6 +85,50 @@ ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py force_sour
 `/scara_cartesian_controller/reference_pose` (操作の目標), `.../command_pose` (実際の指令),
 `.../admittance_offset` (e), `.../force_base` (ベース座標の外力), `/fsr_force_sensor/raw` (AD 値)。
 
+## 演奏デモ (学習済みポリシーでサンプラーを弾く)
+
+ロボットまわりとゲームパッド・サンプラーはノート PC、推論 (GPU) だけをデスクトップで動かす。
+ポリシーは「次に押すキー」の指示文どおりにキーを押し、`scara_sequencer` がサンプラーの MIDI で
+正しい音が鳴ったのを確かめて、曲の順に指示文を進める。
+
+```
+ノート PC                                                              デスクトップ (GPU)
+  ロボット・FSR・手先カメラ・ゲームパッド (scara_gamepad.launch.py)
+     /scara/camera/..., /scara/joint_states ──────────────────────────▶ scara_policy
+     scara_cartesian_controller ◀── /scara/cmd_reference_joints ─────── (SmolVLA)
+  EP-1320 ─USB MIDI─▶ scara_sequencer ── /scara/policy_task ──────────▶   ▲
+                                         (Press the "2" key. など)         │
+  scara_joy_teleop ── R1 (開始 / 停止), L2 (デッドマン) ───────────────────┘
+```
+
+```bash
+export ROS_DOMAIN_ID=42      # 両方の PC で同じ値にする
+
+# ノート PC 1: ロボット・ゲームパッド (データ収集時と同じ設定にする)
+ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py \
+  force_source:=fsr use_camera:=true stretch_per_joint:="[10,10,10,12]" max_velocity_deg_s:=30.0 \
+  deadman_latch:=true
+# ノート PC 2: シーケンサー (サンプラーを USB でつないでおく)
+ros2 run my_scara_force_control_calculator scara_sequencer --ros-args -p mode:=midi
+
+# デスクトップ: ポリシーだけ
+ros2 launch my_scara_force_control_calculator scara_policy.launch.py \
+  policy_path:=.../pretrained_model with_robot:=false use_sequencer:=false
+```
+
+1. SELECT + L2 で基本姿勢に戻す。
+2. L2 を 1 回押す (`deadman_latch:=true` なので押しっぱなし扱いになる)。
+3. R1 でポリシーを開始する。ゲームパッドを置いて演奏に加わる。
+4. 最後の音が鳴るとポリシーが止まり、デッドマンの保持も解除される。R1 でもう一度開始すると曲の最初から。
+
+- 途中で止めるときは L2 をもう一度押す (保持を解除) か R1。ゲームパッドは手の届く所に置く。
+- 指示がずれたら START / L3 / R3 (次の音 / 1 音戻す / 曲の最初へ) で手で合わせる。
+- シーケンサーはどちらか一方の PC でだけ起動する (デスクトップは `use_sequencer:=false`)。2 つあると指示文が混ざる。
+- 両方の PC で同じコミットのこのパッケージをビルドしておく。時計合わせ (chrony) とネットワークの確認は
+  [docs/policy_deployment.md](docs/policy_deployment.md) の「ロボットと推論を別の PC で動かす」。
+- キーと MIDI ノートの対応・曲は [config/sampler_keys.yaml](config/sampler_keys.yaml)
+  (ミ "2" 61 / レ "intra" 59 / ド "." 57 / ソ "5" 64)。
+
 ## FSR (Arduino UNO)
 
 [firmware/fsr_reader](firmware/fsr_reader/fsr_reader.ino) を書き込む (115200 bps, 200 Hz)。
@@ -94,6 +142,7 @@ ros2 launch my_scara_force_control_calculator scara_gamepad.launch.py force_sour
 - [学習データの収集 (rosbag)](docs/data_collection.md)
 - [LeRobot Dataset への変換](docs/dataset_conversion.md)
 - [SmolVLA の学習 (Google Colab 用ノートブック)](notebooks/train_smolvla_scara_colab.ipynb)
+- [学習済みポリシーのデプロイ](docs/policy_deployment.md)
 
 ## テスト (実機不要)
 

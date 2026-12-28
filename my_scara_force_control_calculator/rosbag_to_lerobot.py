@@ -17,6 +17,13 @@
 時刻は受信時刻ではなく header.stamp で合わせる (rosbag2 の受信が詰まっても送信時刻は正しい)。
 既定では outcome が success のエピソードだけを変換する。
 
+タスク文 (--task-mode):
+    single     全フレーム同じ文 (episode.yaml の single_task か --task)
+    next_key   フレームごとに「次に押すキー」の文 (例 'Press the "2" key.')。打鍵は参照関節角から
+               strokes.py で検出し、キーは config/sampler_keys.yaml で判定する。デプロイ時の
+               scara_sequencer と同じ判定なので、指示文の切り替わりが学習時と一致する。
+               最後の打鍵より後のフレームは使わない。キーを判定できない打鍵があるエピソードは skip。
+
 dataset の meta/info.json には `x_scara` キーで signal spec と変換条件の要約を入れ、
 provenance/conversion.json に変換条件・各エピソードの元 bag (uuid, sha256)・コードの git 状態を残す。
 """
@@ -168,6 +175,77 @@ def plan_episode(s: Dict[str, Series], tol_ms: float, lag_ms: float,
         gap_ms=gap, n_candidates=n_cand, trimmed_overlap=trimmed_overlap,
         trimmed_idle_head=head, trimmed_idle_tail=tail,
         dropped_sync=int((~ok).sum()), base_hz=base_hz)
+
+
+# ── タスク文 (next_key) ────────────────────────────────────────────────
+class TaskLabeler:
+    """打鍵を検出し、フレームごとに「次に押すキー」の指示文を付ける."""
+
+    def __init__(self, keys_config: str, urdf: str):
+        from my_scara_force_control_calculator.kinematics import ScaraKinematics
+        from my_scara_force_control_calculator.strokes import KeyMap, default_keys_config
+        if not urdf:
+            from my_scara_force_control_calculator.cartesian_controller_node import _default_urdf
+            urdf = _default_urdf()
+        self.keys_config = keys_config or default_keys_config()
+        self.km = KeyMap.from_yaml(self.keys_config)
+        self.kin = ScaraKinematics.from_urdf(urdf)
+
+    def label(self, s: Dict[str, 'Series'], base: List[int]):
+        """-> (base と同じ長さの指示文 (使わないフレームは None), 打鍵のリスト, エラー)."""
+        from my_scara_force_control_calculator.strokes import detect_strokes, next_key_labels
+        ac = s[ACTION_TOPIC]
+        strokes = detect_strokes(self.kin, self.km, [t * 1e-9 for t in ac.stamps], ac.values)
+        if not strokes:
+            return None, strokes, '打鍵がありません'
+        bad = [i for i, st in enumerate(strokes) if st.key is None]
+        if bad:
+            return None, strokes, (f'キーを判定できない打鍵が {len(bad)} 打あります '
+                                   f'({bad[0] + 1} 打目など)')
+        labels = next_key_labels([t * 1e-9 for t in base], strokes)
+        return [None if k is None else self.km.task(k) for k in labels], strokes, None
+
+    def describe(self, strokes) -> str:
+        return ''.join(self.km.note_of(st.key) for st in strokes)
+
+    def summary(self) -> dict:
+        km = self.km
+        return {'keys_config': Path(self.keys_config).name, 'task_template': km.task_template,
+                'keys': [{'label': k.label, 'note': k.note, 'y_mm': k.y_mm, 'j4_deg': k.j4_deg}
+                         for k in km.keys],
+                'melody': km.melody,
+                'tolerance': {'y_mm': km.y_tol_mm, 'j4_deg': km.j4_tol_deg,
+                              'max_distance': km.max_distance},
+                'detector': {'rise_mm': km.rise_mm, 'drop_mm': km.drop_mm,
+                             'signal': f'{ACTION_TOPIC} -> FK x (tool0)'}}
+
+
+def analyze_tasks(eps, args):
+    lab = TaskLabeler(args.keys_config, args.urdf)
+    melody = ''.join(lab.km.melody)
+    print(f'\n打鍵とキー (台本: {melody})')
+    per_key, n_used, n_all = {}, 0, 0
+    for sd, ep, meta in eps:
+        s = read_bag(ep / 'bag', [CAMERA_TOPIC, STATE_TOPIC, ACTION_TOPIC])
+        p = plan_episode(s, args.sync_tolerance_ms, args.action_lag_ms,
+                         args.trim_idle, args.idle_pad_s, args.idle_eps_rad)
+        if p is None:
+            continue
+        tasks, strokes, err = lab.label(s, p.base)
+        seq = lab.describe(strokes)
+        mark = '' if seq == melody else '  (台本と違う)'
+        if err:
+            print(f'{ep.name:>14} [skip] {err}: {seq}')
+            continue
+        used = [t for t in tasks if t is not None]
+        n_used += len(used)
+        n_all += len(tasks)
+        for t in used:
+            per_key[t] = per_key.get(t, 0) + 1
+        print(f'{ep.name:>14} {len(strokes):2d} 打 {seq}{mark}  使うフレーム {len(used)}/{len(tasks)}')
+    print(f'\n使うフレーム {n_used}/{n_all} (最後の打鍵より後を除く)')
+    for t, n in sorted(per_key.items(), key=lambda x: -x[1]):
+        print(f'  {n:6d}  {t}')
 
 
 # ── エピソードの選択 ──────────────────────────────────────────────────────
@@ -400,6 +478,7 @@ def convert(eps, args):
         raise SystemExit(f'既に存在します: {root} (消すか、別の --repo-id にしてください)')
 
     topics = [CAMERA_TOPIC, STATE_TOPIC, ACTION_TOPIC]
+    labeler = TaskLabeler(args.keys_config, args.urdf) if args.task_mode == 'next_key' else None
     dataset = None
     records, skipped = [], []
     shape = None
@@ -420,15 +499,31 @@ def convert(eps, args):
         if abs(p.base_hz - args.fps) / args.fps > 0.15:
             print(f'[warn] {ep.name}: カメラ実測 {p.base_hz:.1f} Hz と --fps {args.fps} が合わない')
 
+        episode_task = args.task or meta.get('single_task') or ''
+        strokes = []
+        if labeler is not None:
+            tasks, strokes, err = labeler.label(s, p.base)
+            if err:
+                print(f'[skip] {ep.name}: {err}')
+                skipped.append({'episode_dir': f'{sd.name}/{ep.name}', 'reason': err})
+                continue
+        else:
+            tasks = [episode_task] * len(p.base)
+
         cam = s[CAMERA_TOPIC]
         cam_idx = {t: i for i, t in enumerate(cam.stamps)}
         frames = []
-        for t, i, j in zip(p.base, p.state_idx, p.action_idx):
+        for t, i, j, task in zip(p.base, p.state_idx, p.action_idx, tasks):
+            if task is None:                # 最後の打鍵より後
+                continue
             img = _decode(cam.values[cam_idx[t]])
             if img is None:
                 continue
-            frames.append((img, s[STATE_TOPIC].values[i], s[ACTION_TOPIC].values[j]))
-        if not frames:
+            frames.append((img, s[STATE_TOPIC].values[i], s[ACTION_TOPIC].values[j], task))
+        if len(frames) < args.min_frames:
+            reason = f'フレームが少ない ({len(frames)})'
+            print(f'[skip] {ep.name}: {reason}')
+            skipped.append({'episode_dir': f'{sd.name}/{ep.name}', 'reason': reason})
             continue
 
         if dataset is None:
@@ -444,9 +539,8 @@ def convert(eps, args):
                 features=features, use_videos=args.videos,
                 image_writer_threads=4, batch_encoding_size=1)
 
-        task = args.task or meta.get('single_task') or ''
         n_bad = 0
-        for img, q, a in frames:
+        for img, q, a, task in frames:
             if img.shape != shape:
                 n_bad += 1
                 continue
@@ -463,7 +557,12 @@ def convert(eps, args):
             'episode_uuid': meta.get('episode_uuid'),
             'episode_index': meta.get('episode_index'),
             'outcome': meta.get('outcome'),
-            'single_task': task,
+            'single_task': episode_task,
+            'task_mode': args.task_mode,
+            'strokes': [{'key': st.key, 't_peak': round(st.t_peak, 3), 't_detect': round(st.t_detect, 3),
+                         'y_mm': round(st.y_mm, 1), 'j4_deg': round(st.j4_deg, 1),
+                         'depth_mm': round(st.depth_mm, 1)} for st in strokes],
+            'stroke_notes': labeler.describe(strokes) if labeler else '',
             'start_time': meta.get('start_time'),
             'duration_sec': meta.get('duration_sec'),
             'bag_sha256': meta.get('bag_sha256'),
@@ -492,6 +591,8 @@ def convert(eps, args):
             'observation.state': f'{STATE_TOPIC} position (J1..J4, rad)',
             'action': f'{ACTION_TOPIC} position (J1..J4, rad)',
             IMAGE_KEY: f'{CAMERA_TOPIC} (JPEG -> RGB)',
+            'task': ('次に押すキーの指示文 (strokes.py で打鍵を検出し config/sampler_keys.yaml で判定)'
+                     if labeler else 'episode.yaml の single_task (--task で上書き)'),
             'sync': 'header.stamp の最近傍。基準はカメラ',
         },
         'episodes': records,
@@ -524,7 +625,10 @@ def convert(eps, args):
         'action_lag_ms': args.action_lag_ms,
         'trim_idle': args.trim_idle,
         'provenance': 'provenance/conversion.json',
+        'task_mode': args.task_mode,
     }
+    if labeler is not None:
+        info['x_scara']['next_key'] = labeler.summary()
     info_path.write_text(json.dumps(info, ensure_ascii=False, indent=4))
     print(f'\n完了: {len(records)} エピソード, {sum(r["frames"] for r in records)} フレーム -> {root}')
     if skipped:
@@ -562,6 +666,10 @@ def main(argv=None):
     ap.add_argument('--episodes', type=_int_list, default=None, help='episode_index で絞る (例 0-10,15)')
     ap.add_argument('--exclude', type=_int_list, default=[], help='除外する episode_index')
     ap.add_argument('--task', default='', help='タスク文を上書き (空なら episode.yaml の single_task)')
+    ap.add_argument('--task-mode', choices=['single', 'next_key'], default='single',
+                    help='single: 全フレーム同じ文 / next_key: フレームごとに次に押すキーの文')
+    ap.add_argument('--keys-config', default='', help='next_key のキー定義 (既定: config/sampler_keys.yaml)')
+    ap.add_argument('--urdf', default='', help='next_key の手先位置の計算に使う URDF (既定: three_d_mouse_leader)')
     ap.add_argument('--fps', type=int, default=30)
     ap.add_argument('--sync-tolerance-ms', type=float, default=20.0)
     ap.add_argument('--action-lag-ms', type=float, default=0.0)
@@ -587,6 +695,8 @@ def main(argv=None):
         plot_from_args(eps, args)
     if args.mode == 'analyze':
         analyze(eps, args)
+        if args.task_mode == 'next_key':
+            analyze_tasks(eps, args)
     else:
         convert(eps, args)
 

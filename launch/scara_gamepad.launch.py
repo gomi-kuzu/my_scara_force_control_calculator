@@ -44,6 +44,8 @@ def generate_launch_description():
         DeclareLaunchArgument('urdf_path', default_value=default_urdf),
         DeclareLaunchArgument('use_rviz', default_value='true'),
         DeclareLaunchArgument('joy_device_id', default_value='0'),
+        DeclareLaunchArgument('deadman_latch', default_value='false',
+                              description='true: L2 を 1 回押すとデッドマンを保持、もう一度押すと解除'),
         DeclareLaunchArgument('max_velocity_deg_s', default_value='30.0',
                               description='関節速度の上限 [deg/s] (制御ノードとドライバの両方)'),
         DeclareLaunchArgument('stretch', default_value='40'),
@@ -72,8 +74,10 @@ def generate_launch_description():
     teleop = Node(
         package='my_scara_force_control_calculator', executable='scara_joy_teleop',
         name='scara_joy_teleop', output='screen',
-        parameters=[L('gamepad_params'), {'fake_force_enabled': ParameterValue(
-            PythonExpression(['"', L('force_source'), '" == "gamepad"']), value_type=bool)}],
+        parameters=[L('gamepad_params'), {
+            'fake_force_enabled': ParameterValue(
+                PythonExpression(['"', L('force_source'), '" == "gamepad"']), value_type=bool),
+            'deadman_latch': ParameterValue(L('deadman_latch'), value_type=bool)}],
     )
     controller = Node(
         package='my_scara_force_control_calculator', executable='scara_cartesian_controller',
