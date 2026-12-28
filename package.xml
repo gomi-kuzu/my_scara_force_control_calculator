@@ -4,7 +4,7 @@
   <name>my_scara_force_control_calculator</name>
   <version>0.1.0</version>
   <description>Cartesian teleop (gamepad) and position-based admittance control for the 4-axis SCARA</description>
-  <maintainer email="inoma@users.noreply.github.com">inoma</maintainer>
+  <maintainer email="gomi-kuzu@users.noreply.github.com">gomi-kuzu</maintainer>
   <license>Apache-2.0</license>
 
   <depend>rclpy</depend>
