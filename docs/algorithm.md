@@ -444,3 +444,27 @@ flowchart TB
     end
     e --> sum
 ```
+
+<details>
+<summary>横長版 (スライド用。青: 操作 4 章 / 橙: 外力 5・6 章 / 緑: 指令から関節へ)</summary>
+
+```mermaid
+flowchart LR
+    pad["ゲームパッド<br/>速度指令 v"] -->|"積分"| xref["操作の目標<br/>x_ref"]
+    xref --> sum(("+"))
+    sum --> xcmd["手先指令<br/>x_cmd"]
+    xcmd -->|"IK"| q["関節角 q"]
+    q -->|"速度の上限"| drv["ドライバ"]
+    fsr["FSR<br/>AD 値 u"] -->|"校正・LPF"| f["力の大きさ f"]
+    f -->|"× d, R_tool"| F["外力 F"]
+    F -->|"M ë + D ė + K e = F"| e["ずれ e"]
+    e --> sum
+    classDef op fill:#e8f0fe,stroke:#4a6fb5,color:#1a1a1a
+    classDef adm fill:#fdeee4,stroke:#c0703a,color:#1a1a1a
+    classDef out fill:#eef6ea,stroke:#5a8f4a,color:#1a1a1a
+    class pad,xref op
+    class fsr,f,F,e adm
+    class sum,xcmd,q,drv out
+```
+
+</details>
